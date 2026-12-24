@@ -1,0 +1,60 @@
+diff --git a/apps/frontend/src/pages/activity/activity-page.tsx b/apps/frontend/src/pages/activity/activity-page.tsx
+index acd03d5..6a76a6d 100644
+--- a/apps/frontend/src/pages/activity/activity-page.tsx
++++ b/apps/frontend/src/pages/activity/activity-page.tsx
+@@ -12,6 +12,7 @@ import { SyncButton } from "@/features/wealthfolio-connect/components/sync-butto
+ import { useShowConnectAccountLink } from "@/features/wealthfolio-connect/hooks/use-show-connect-account-link";
+ import { connectPagePath } from "@/features/wealthfolio-connect/lib/connect-url";
+ import { usePersistentState } from "@/hooks/use-persistent-state";
++import { logicalProfiles, reconcileFilter } from "@/features/profiles/logical-profiles";
+ import { usePortfolios } from "@/hooks/use-portfolios";
+ import { useIsCompactTableViewport, useIsMobileViewport } from "@/hooks/use-platform";
+ import { getActivityRestrictionLevel } from "@/lib/activity-restrictions";
+@@ -124,7 +125,11 @@ const ActivityPage = ({ initialAction }: ActivityPageProps) => {
+     "activity-filter-scope",
+     { type: "all" },
+   );
+-  const { data: portfolios = [] } = usePortfolios();
++  const { data: accounts = [], isSuccess: accountsLoaded } = useQuery<Account[], Error>({
++    queryKey: [QueryKeys.ACCOUNTS],
++    queryFn: () => getAccounts(),
++  });
++  const { data: portfolios = [], isSuccess: portfoliosLoaded } = usePortfolios();
+   const [selectedActivityTypes, setSelectedActivityTypes] = usePersistentState<ActivityType[]>(
+     "activity-filter-types",
+     [],
+@@ -173,9 +178,22 @@ const ActivityPage = ({ initialAction }: ActivityPageProps) => {
+     searchParams.has("activity") ||
+     searchParams.has("healthContext");
+   const isHealthActivityDeepLink = activityUrlFilters.healthContext === "activity";
+-  const accountScope =
++  const requestedScope =
+     activityUrlFilters.accountScope ??
+     (hasActivityUrlFilters ? ALL_ACCOUNT_SCOPE : persistedAccountScope);
++  // A stored or linked account can belong to another logical profile.
++  // Retain the original filter for the next time its members are visible.
++  const logicalSelection = logicalProfiles()?.selected;
++  const accountScope = useMemo(() => {
++    if (!logicalSelection || logicalSelection === "all" || requestedScope.type === "all") return requestedScope;
++    if (requestedScope.type === "portfolio" ? !portfoliosLoaded : !accountsLoaded)
++      return requestedScope;
++    return reconcileFilter(
++      requestedScope,
++      accounts.map(({ id }) => id),
++      portfolios,
++    );
++  }, [logicalSelection, requestedScope, portfoliosLoaded, accountsLoaded, accounts, portfolios]);
+   const statusFilter =
+     activityUrlFilters.statusFilter ?? (hasActivityUrlFilters ? "all" : persistedStatusFilter);
+   // Health Center deeplinks can scope the list to specific activity types / a date
+@@ -361,10 +379,6 @@ const ActivityPage = ({ initialAction }: ActivityPageProps) => {
+     [debouncedUpdateSearch, hasActivityUrlFilters, materializeInvestmentFilters, setSearchInput],
+   );
+ 
+-  const { data: accounts = [] } = useQuery<Account[], Error>({
+-    queryKey: [QueryKeys.ACCOUNTS],
+-    queryFn: () => getAccounts(),
+-  });
+   const isDatagridView = viewMode === "datagrid";
+   const shouldUseDatagridView = isDatagridView && !isCompactTableViewport;
+ 

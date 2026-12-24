@@ -45,6 +45,8 @@ jobs:
           open(p, "w").write(s)
           '
           git apply --recount ../patches-repo/patches/account-liabilities.patch
+          git checkout -- apps/frontend/src/pages/activity/activity-page.tsx
+          git apply ../patches-repo/patches/05-activity-page-3.14.1.patch
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
