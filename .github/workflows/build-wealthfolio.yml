@@ -19,8 +19,16 @@ permissions:
   packages: write
 
 jobs:
-  build-arm64:
-    runs-on: ubuntu-24.04-arm
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+          - arch: amd64
+            runner: ubuntu-latest
+    runs-on: ${{ matrix.runner }}
     steps:
       - name: Checkout patches
         uses: actions/checkout@v4
@@ -61,13 +69,13 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build and push ARM64 image
+      - name: Build and push ${{ matrix.arch }} image
         uses: docker/build-push-action@v6
         with:
           context: wealthfolio
           push: true
           tags: |
-            ghcr.io/nagramachandran/wealthfolio:${{ (inputs.version || 'v3.14.1') }}-arm64-patched
-            ghcr.io/nagramachandran/wealthfolio:latest-arm64-patched
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+            ghcr.io/nagramachandran/wealthfolio:${{ (inputs.version || 'v3.14.1') }}-${{ matrix.arch }}-patched
+            ghcr.io/nagramachandran/wealthfolio:latest-${{ matrix.arch }}-patched
+          cache-from: type=gha,scope=${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.arch }}
