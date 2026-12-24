@@ -40,8 +40,8 @@ jobs:
           python3 -c '
           p = "../patches-repo/patches/account-liabilities.patch"
           s = open(p).read()
-          s = s.replace("  const hasMobileInvestmentsToolbar =\n", "")
-          s = s.replace("    isMobileViewport && currentTab === \"investments\" && !hasNoInvestments;\n", "")
+          s = s.replace("   const hasMobileInvestmentsToolbar =\n", "")
+          s = s.replace("     isMobileViewport && currentTab === \"investments\" && !hasNoInvestments;\n", "")
           open(p, "w").write(s)
           '
           git apply --recount ../patches-repo/patches/account-liabilities.patch
