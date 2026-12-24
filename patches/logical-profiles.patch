@@ -1,0 +1,1359 @@
+diff --git a/apps/frontend/src/App.tsx b/apps/frontend/src/App.tsx
+index 0f8ed58..9a30286 100644
+--- a/apps/frontend/src/App.tsx
++++ b/apps/frontend/src/App.tsx
+@@ -1,4 +1,5 @@
+ import { ActivitySplitReviewProvider } from "@/features/spending/components/activity-split-review-provider";
++import { LogicalProfileGate } from "@/features/profiles/logical-profile-gate";
+ import { ProfileShell } from "@/features/profiles/profile-shell";
+ import { NativeDatabaseGate } from "@/features/database-recovery/native-database-gate";
+ import { isWeb } from "@/adapters";
+@@ -88,7 +89,9 @@ function App() {
+             {isWebEnv ? (
+               <AuthGate fallback={<LoginPage />}>
+                 <ProfileShell>
+-                  <NativeDatabaseGate>{content}</NativeDatabaseGate>
++                  <NativeDatabaseGate>
++                    <LogicalProfileGate>{content}</LogicalProfileGate>
++                  </NativeDatabaseGate>
+                 </ProfileShell>
+               </AuthGate>
+             ) : (
+diff --git a/apps/frontend/src/features/profiles/logical-profile-gate.tsx b/apps/frontend/src/features/profiles/logical-profile-gate.tsx
+new file mode 100644
+index 0000000..b40e657
+--- /dev/null
++++ b/apps/frontend/src/features/profiles/logical-profile-gate.tsx
+@@ -0,0 +1,67 @@
++import { getAccounts, getPortfolios } from "@/adapters";
++import { StartupScreen } from "@/components/startup-screen";
++import { useAccountScopeStore } from "@/lib/account-scope-store";
++import type { AccountScope } from "@/lib/types";
++import { useQuery } from "@tanstack/react-query";
++import type { ReactNode } from "react";
++import { useTranslation } from "react-i18next";
++import {
++  type LogicalProfileConfig,
++  installLogicalProfiles,
++  logicalProfiles,
++  reconcileFilter,
++} from "./logical-profiles";
++import { profileFetch, profileScope } from "./session";
++
++async function restoreAccountFilter() {
++  const { wfPreviousFilter: filter, ...state } = (window.history.state ?? {}) as {
++    wfPreviousFilter?: AccountScope;
++  };
++  if (!filter) return;
++  const detail = /^\/accounts\/([^/]+)\/?$/.exec(window.location.pathname);
++  const ids =
++    detail || filter.type === "account" || filter.type === "accounts"
++      ? (await getAccounts(true)).map(({ id }) => id)
++      : [];
++  const portfolios = filter.type === "portfolio" ? await getPortfolios() : [];
++  useAccountScopeStore.getState().setScope(reconcileFilter(filter, ids, portfolios));
++  const unavailable = detail && !ids.some((id) => encodeURIComponent(id) === detail[1]);
++  window.history.replaceState(state, "", unavailable ? "/dashboard" : window.location.href);
++}
++
++async function bootstrap() {
++  if (!logicalProfiles()) {
++    const response = await profileFetch("/api/v1/logical-profiles", {
++      credentials: "same-origin",
++      cache: "no-store",
++      signal: AbortSignal.timeout(15000),
++    });
++    // Retain compatibility with servers predating logical profile support.
++    if (response.status === 404) return true;
++    if (!response.ok) throw new Error("Profile configuration unavailable");
++    if (!installLogicalProfiles((await response.json()) as LogicalProfileConfig)) return true;
++  }
++  await restoreAccountFilter();
++  return true;
++}
++
++export function LogicalProfileGate({ children }: { children: ReactNode }) {
++  const { t } = useTranslation("common");
++  const query = useQuery({
++    queryKey: ["logical-profiles", profileScope()],
++    queryFn: bootstrap,
++    staleTime: "static",
++    retry: false,
++  });
++  if (query.isPending) return <StartupScreen />;
++  if (query.isError) {
++    return (
++      <StartupScreen error={t("profiles.errors.startupFailed")}>
++        <button type="button" onClick={() => void query.refetch()}>
++          {t("retry")}
++        </button>
++      </StartupScreen>
++    );
++  }
++  return children;
++}
+diff --git a/apps/frontend/src/features/profiles/logical-profile-selector.tsx b/apps/frontend/src/features/profiles/logical-profile-selector.tsx
+new file mode 100644
+index 0000000..ec6022e
+--- /dev/null
++++ b/apps/frontend/src/features/profiles/logical-profile-selector.tsx
+@@ -0,0 +1,37 @@
++import { useTranslation } from "react-i18next";
++import { logicalProfiles, switchLogicalProfiles } from "./logical-profiles";
++
++export function LogicalProfileSelector() {
++  const { t } = useTranslation("common");
++  const scope = logicalProfiles();
++  if (!scope) return null;
++  return (
++    <div className="bg-background flex shrink-0 items-center justify-end gap-3 border-b px-4 py-2 text-sm">
++      {scope.adminUrl && (
++        <a
++          className="text-muted-foreground hover:text-foreground hover:underline"
++          href={scope.adminUrl}
++        >
++          WF Admin
++        </a>
++      )}
++      <select
++        aria-label={t("profiles.switch")}
++        className="bg-background border-input min-w-0 rounded-md border px-2 py-1 font-medium"
++        value={scope.selected}
++        onChange={(event) => switchLogicalProfiles(event.target.value)}
++      >
++        {scope.options.map((value) => (
++          <option key={value} value={value}>
++            {value === "all"
++              ? t("profiles.avatarAll")
++              : value
++                  .split(",")
++                  .map((name) => name === "bigleap" ? "BigLeap" : name.charAt(0).toUpperCase() + name.slice(1))
++                  .join(" + ")}
++          </option>
++        ))}
++      </select>
++    </div>
++  );
++}
+diff --git a/apps/frontend/src/features/profiles/logical-profiles.test.tsx b/apps/frontend/src/features/profiles/logical-profiles.test.tsx
+new file mode 100644
+index 0000000..bc35b94
+--- /dev/null
++++ b/apps/frontend/src/features/profiles/logical-profiles.test.tsx
+@@ -0,0 +1,188 @@
++import { fireEvent, render, screen } from "@testing-library/react";
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++
++const reload = vi.hoisted(() => vi.fn());
++vi.mock("@/lib/reload-application", () => ({ reloadApplication: reload }));
++vi.mock("@/components/startup-screen", () => ({
++  StartupScreen: ({ error }: { error?: string }) => <div>{error ? "Error" : "Opening"}</div>,
++}));
++vi.mock("@/adapters", () => ({
++  getAccounts: () => Promise.resolve([{ id: "visible" }]),
++  getPortfolios: () => Promise.resolve([{ id: "selected", accountIds: ["visible"] }]),
++}));
++
++const config = {
++  profiles: ["varun", "moye", "charan"],
++  default_profile: "moye",
++  admin_url: "/admin/?view=tax",
++};
++const key = "wf.logicalProfiles.v1";
++
++async function session() {
++  const api = await import("./session");
++  api.installProfileSession({ profileId: "native", scopeId: "scope" });
++  return api;
++}
++
++beforeEach(() => {
++  vi.resetModules();
++  sessionStorage.clear();
++  reload.mockClear();
++  window.history.replaceState(null, "", "/dashboard");
++});
++
++afterEach(() => vi.unstubAllGlobals());
++
++describe("logical profile selection", () => {
++  it.each(["moye", "varun", "charan", "moye,varun", "moye,charan", "varun,charan", "all"])(
++    "applies %s to web reports and exports alongside the native scope",
++    async (value) => {
++      if (value !== "moye") sessionStorage.setItem(key, JSON.stringify(value.split(",")));
++      const api = await session();
++      const { installLogicalProfiles } = await import("./logical-profiles");
++      const scope = installLogicalProfiles(config);
++      expect(scope?.selected).toBe(value);
++      const fetch = vi.fn((_url: string, _init: RequestInit) =>
++        Promise.resolve(new Response(null, { status: 204 })),
++      );
++      vi.stubGlobal("fetch", fetch);
++      for (const path of [
++        "net-worth/history",
++        "holdings/query",
++        "activities/search",
++        "utilities/export/all/csv",
++      ]) {
++        await api.profileFetch("/api/v1/" + path);
++        const headers = new Headers(fetch.mock.calls.at(-1)?.[1]?.headers);
++        expect(headers.get("x-wf-profile-scope")).toBe("scope");
++        expect(headers.get("x-wf-logical-profiles")).toBe(value);
++      }
++    },
++  );
++
++  it.each(["bad JSON", "[]", '["unmapped"]', '["all","moye"]'])(
++    "defaults safely for %s",
++    async (invalid) => {
++      sessionStorage.setItem(key, invalid);
++      const { installLogicalProfiles } = await import("./logical-profiles");
++      expect(installLogicalProfiles(config)?.selected).toBe("moye");
++    },
++  );
++
++  it("adds BigLeap and preserves the original household as a distinct triple", async () => {
++    await session();
++    const { installLogicalProfiles } = await import("./logical-profiles");
++    const { LogicalProfileSelector } = await import("./logical-profile-selector");
++    sessionStorage.setItem(key, JSON.stringify(["moye", "varun", "charan"]));
++    const scope = installLogicalProfiles({ ...config, profiles: ["bigleap", "charan", "moye", "varun"] });
++    expect(scope?.selected).toBe("moye,varun,charan");
++    expect(new Set(scope?.options).size).toBe(15);
++    render(<LogicalProfileSelector />);
++    expect(screen.getByRole("option", { name: "BigLeap" })).toBeDefined();
++    expect(screen.getByRole("option", { name: "Moye + Varun + Charan" })).toBeDefined();
++  });
++
++  it("renders the default, every pair and All, and keeps old work scoped until reload", async () => {
++    const api = await session();
++    const { installLogicalProfiles } = await import("./logical-profiles");
++    const { LogicalProfileSelector } = await import("./logical-profile-selector");
++    installLogicalProfiles(config);
++    render(<LogicalProfileSelector />);
++    expect(screen.getAllByRole("option").map((option) => option.textContent)).toEqual([
++      "Moye",
++      "Varun",
++      "Charan",
++      "Moye + Varun",
++      "Moye + Charan",
++      "Varun + Charan",
++      "All",
++    ]);
++    fireEvent.change(screen.getByRole("combobox"), { target: { value: "varun,charan" } });
++    expect(sessionStorage.getItem(key)).toBe('["varun","charan"]');
++    expect(reload).toHaveBeenCalledOnce();
++    expect(api.profileHeaders()["x-wf-logical-profiles"]).toBe("moye");
++  });
++
++  it("consumes the admin selection and preserves unrelated route filters", async () => {
++    window.history.replaceState(
++      { idx: 3 },
++      "",
++      "/holdings?view=assets&wfProfiles=charan,moye#detail",
++    );
++    const { installLogicalProfiles } = await import("./logical-profiles");
++    const scope = installLogicalProfiles(config);
++    expect(scope?.selected).toBe("moye,charan");
++    expect(sessionStorage.getItem(key)).toBe('["moye","charan"]');
++    expect(window.location.search + window.location.hash).toBe("?view=assets#detail");
++    expect(window.history.state).toEqual({ idx: 3 });
++    const admin = new URL(scope!.adminUrl!);
++    expect(admin.searchParams.get("view")).toBe("tax");
++    expect(admin.searchParams.get("wfProfiles")).toBe("moye,charan");
++  });
++
++  it("intersects account filters, falling back only when no selected account remains", async () => {
++    const { reconcileFilter } = await import("./logical-profiles");
++    expect(reconcileFilter({ type: "accounts", accountIds: ["a", "b"] }, ["b", "c"])).toEqual({
++      type: "accounts",
++      accountIds: ["b"],
++    });
++    expect(reconcileFilter({ type: "account", accountId: "a" }, ["b"])).toEqual({ type: "all" });
++  });
++});
++
++describe("financial startup", () => {
++  async function boot(status: number, body: unknown) {
++    const api = await session();
++    const request = vi.fn((_url: string, _init: RequestInit) =>
++      Promise.resolve(Response.json(body, { status })),
++    );
++    vi.stubGlobal("fetch", request);
++    const { LogicalProfileGate } = await import("./logical-profile-gate");
++    const { LogicalProfileSelector } = await import("./logical-profile-selector");
++    const { QueryClientProvider: Provider, QueryClient: Client } =
++      await import("@tanstack/react-query");
++    render(
++      <Provider client={new Client()}>
++        <LogicalProfileGate>
++          <LogicalProfileSelector />
++          <div>Reports</div>
++        </LogicalProfileGate>
++      </Provider>,
++    );
++    await screen.findByText(status === 503 ? "Error" : "Reports");
++    const [url, init] = request.mock.calls[0];
++    expect(url).toBe("/api/v1/logical-profiles");
++    expect(new Headers(init.headers).has("x-wf-logical-profiles")).toBe(false);
++    return api;
++  }
++
++  it.each([200, 404])(
++    "retains native-only behavior on unconfigured or older servers (%s)",
++    async (status) => {
++      const api = await boot(status, { profiles: [] });
++      expect(screen.queryByRole("combobox")).toBeNull();
++      expect(api.profileHeaders()).toEqual({ "x-wf-profile-scope": "scope" });
++    },
++  );
++
++  it("does not start unfiltered reports on configuration failure", async () => {
++    await boot(503, {});
++    expect(screen.queryByText("Reports")).toBeNull();
++  });
++
++  it("keeps valid filters but leaves a detail route unavailable in the new view", async () => {
++    window.history.replaceState(
++      { wfPreviousFilter: { type: "portfolio", portfolioId: "selected" } },
++      "",
++      "/accounts/hidden",
++    );
++    const api = await boot(200, config);
++    expect(api.profileHeaders()["x-wf-logical-profiles"]).toBe("moye");
++    expect(window.location.pathname).toBe("/dashboard");
++    const { useAccountScopeStore } = await import("@/lib/account-scope-store");
++    expect(useAccountScopeStore.getState().scope).toEqual({
++      type: "portfolio",
++      portfolioId: "selected",
++    });
++  });
++});
+diff --git a/apps/frontend/src/features/profiles/logical-profiles.ts b/apps/frontend/src/features/profiles/logical-profiles.ts
+new file mode 100644
+index 0000000..2dc1111
+--- /dev/null
++++ b/apps/frontend/src/features/profiles/logical-profiles.ts
+@@ -0,0 +1,132 @@
++import { useAccountScopeStore } from "@/lib/account-scope-store";
++import { reloadApplication } from "@/lib/reload-application";
++import type { AccountScope } from "@/lib/types";
++
++export interface LogicalProfileConfig {
++  profiles: string[];
++  default_profile: string;
++  admin_url?: string;
++}
++
++interface LogicalProfiles {
++  selected: string;
++  options: string[];
++  adminUrl?: string;
++}
++
++const storageKey = "wf.logicalProfiles.v1";
++const queryKey = "wfProfiles";
++let active: LogicalProfiles | undefined;
++
++export function logicalProfiles() {
++  return active;
++}
++
++function storedSelection(): unknown {
++  try {
++    return JSON.parse(sessionStorage.getItem(storageKey) ?? "null");
++  } catch {
++    return null;
++  }
++}
++
++function saveSelection(value: string) {
++  try {
++    sessionStorage.setItem(storageKey, JSON.stringify(value.split(",")));
++    return true;
++  } catch {
++    return false;
++  }
++}
++
++function adminLink(url: string | undefined, selected: string) {
++  if (!url) return;
++  try {
++    const link = new URL(url, window.location.href);
++    if (link.protocol !== "https:" && link.protocol !== "http:") return;
++    link.searchParams.set(queryKey, selected);
++    return link.href;
++  } catch {
++    return;
++  }
++}
++
++// The active header stays fixed for the document. Only a new admission after
++// reload can start financial queries for a different set of profiles.
++export function installLogicalProfiles(config: LogicalProfileConfig) {
++  if (active) return active;
++  const { profiles: available, default_profile: fallback, admin_url } = config;
++  if (!Array.isArray(available)) throw new Error("Invalid profile configuration");
++  if (!available.length) return;
++  if (!available.includes(fallback) || available.some((id) => !/^[a-z0-9_-]+$/.test(id))) {
++    throw new Error("Invalid profile configuration");
++  }
++
++  const profiles = [fallback, ...available.filter((id) => id !== fallback)];
++  if (profiles.includes("bigleap")) {
++    const order = ["moye", "varun", "charan", "bigleap"];
++    profiles.splice(1, profiles.length, ...profiles.slice(1).sort((a, b) => order.indexOf(a) - order.indexOf(b)));
++  }
++  const url = new URL(window.location.href);
++  const incoming = url.searchParams.get(queryKey);
++  const requested = incoming === null ? storedSelection() : incoming.split(",");
++  let selected = fallback;
++  if (Array.isArray(requested) && requested.length > 0) {
++    if (requested.length === 1 && requested[0] === "all") selected = "all";
++    else if (requested.every((id) => typeof id === "string" && profiles.includes(id))) {
++      const ordered = profiles.filter((id) => requested.includes(id));
++      selected =
++        ordered.length === profiles.length && ordered.length > 1 ? "all" : ordered.join(",");
++    }
++  }
++  saveSelection(selected);
++  if (incoming !== null) {
++    url.searchParams.delete(queryKey);
++    window.history.replaceState(window.history.state, "", url);
++  }
++  const pairs = profiles.flatMap((id, index) =>
++    profiles.slice(index + 1).map((other) => [id, other].join(",")),
++  );
++  const triples = profiles.length === 4
++    ? profiles.map((_, index) => profiles.filter((_, i) => i !== 3 - index).join(","))
++    : [];
++  active = {
++    selected,
++    options: [...profiles, ...(profiles.length > 2 ? pairs : []), ...triples, "all"],
++    adminUrl: adminLink(admin_url, selected),
++  };
++  return active;
++}
++
++export function switchLogicalProfiles(value: string) {
++  if (!active?.options.includes(value) || active.selected === value) return;
++  const url = new URL(window.location.href);
++  if (!saveSelection(value)) url.searchParams.set(queryKey, value);
++  window.history.replaceState(
++    {
++      ...window.history.state,
++      wfPreviousFilter: useAccountScopeStore.getState().scope,
++    },
++    "",
++    url,
++  );
++  reloadApplication();
++}
++
++export function reconcileFilter(
++  filter: AccountScope,
++  accountIds: string[],
++  portfolios: { id: string; accountIds: string[] }[] = [],
++): AccountScope {
++  if (
++    filter.type === "portfolio" &&
++    portfolios.some((p) => p.id === filter.portfolioId && p.accountIds.length > 0)
++  )
++    return filter;
++  if (filter.type === "account" && accountIds.includes(filter.accountId)) return filter;
++  if (filter.type === "accounts" && Array.isArray(filter.accountIds)) {
++    const available = filter.accountIds.filter((id) => accountIds.includes(id));
++    if (available.length) return { type: "accounts", accountIds: available };
++  }
++  return { type: "all" };
++}
+diff --git a/apps/frontend/src/features/profiles/session.ts b/apps/frontend/src/features/profiles/session.ts
+index 425c36f..72d137c 100644
+--- a/apps/frontend/src/features/profiles/session.ts
++++ b/apps/frontend/src/features/profiles/session.ts
+@@ -1,3 +1,4 @@
++import { logicalProfiles } from "./logical-profiles";
+ import { classifyAuthResponse, notifyUnauthorized } from "@/lib/auth-token";
+ import { deferApplicationReload, reloadApplication } from "@/lib/reload-application";
+ 
+@@ -38,7 +39,10 @@ export function revokeProfileSession() {
+   window.dispatchEvent(new Event("wealthfolio:profile-locked"));
+ }
+ export function profileHeaders(): Record<string, string> {
+-  return { "x-wf-profile-scope": profileScope() };
++  const headers: Record<string, string> = { "x-wf-profile-scope": profileScope() };
++  const profiles = logicalProfiles();
++  if (profiles) headers["x-wf-logical-profiles"] = profiles.selected;
++  return headers;
+ }
+ 
+ export async function profileFetch(
+@@ -46,7 +50,7 @@ export async function profileFetch(
+   init: RequestInit = {},
+ ): Promise<Response> {
+   const headers = new Headers(init.headers);
+-  headers.set("x-wf-profile-scope", profileScope());
++  for (const [key, value] of Object.entries(profileHeaders())) headers.set(key, value);
+   const response = await fetch(input, { ...init, headers });
+   if (classifyAuthResponse(response) === "signIn") {
+     notifyUnauthorized("signIn");
+diff --git a/apps/frontend/src/pages/activity/activity-page.tsx b/apps/frontend/src/pages/activity/activity-page.tsx
+index d7a6b6f..7a960c0 100644
+--- a/apps/frontend/src/pages/activity/activity-page.tsx
++++ b/apps/frontend/src/pages/activity/activity-page.tsx
+@@ -10,6 +10,7 @@ import { SyncButton } from "@/features/wealthfolio-connect/components/sync-butto
+ import { useShowConnectAccountLink } from "@/features/wealthfolio-connect/hooks/use-show-connect-account-link";
+ import { connectPagePath } from "@/features/wealthfolio-connect/lib/connect-url";
+ import { usePersistentState } from "@/hooks/use-persistent-state";
++import { logicalProfiles, reconcileFilter } from "@/features/profiles/logical-profiles";
+ import { usePortfolios } from "@/hooks/use-portfolios";
+ import { useIsCompactTableViewport, useIsMobileViewport } from "@/hooks/use-platform";
+ import { getActivityRestrictionLevel } from "@/lib/activity-restrictions";
+@@ -116,7 +117,11 @@ const ActivityPage = ({ initialAction }: ActivityPageProps) => {
+     "activity-filter-scope",
+     { type: "all" },
+   );
+-  const { data: portfolios = [] } = usePortfolios();
++  const { data: accounts = [], isSuccess: accountsLoaded } = useQuery<Account[], Error>({
++    queryKey: [QueryKeys.ACCOUNTS],
++    queryFn: () => getAccounts(),
++  });
++  const { data: portfolios = [], isSuccess: portfoliosLoaded } = usePortfolios();
+   const [selectedActivityTypes, setSelectedActivityTypes] = usePersistentState<ActivityType[]>(
+     "activity-filter-types",
+     [],
+@@ -164,9 +169,22 @@ const ActivityPage = ({ initialAction }: ActivityPageProps) => {
+     searchParams.has("activity") ||
+     searchParams.has("healthContext");
+   const isHealthActivityDeepLink = activityUrlFilters.healthContext === "activity";
+-  const accountScope =
++  const requestedScope =
+     activityUrlFilters.accountScope ??
+     (hasActivityUrlFilters ? ALL_ACCOUNT_SCOPE : persistedAccountScope);
++  // A stored or linked account can belong to another logical profile.
++  // Retain the original filter for the next time its members are visible.
++  const selection = logicalProfiles()?.selected;
++  const accountScope = useMemo(() => {
++    if (!selection || selection === "all" || requestedScope.type === "all") return requestedScope;
++    if (requestedScope.type === "portfolio" ? !portfoliosLoaded : !accountsLoaded)
++      return requestedScope;
++    return reconcileFilter(
++      requestedScope,
++      accounts.map(({ id }) => id),
++      portfolios,
++    );
++  }, [selection, requestedScope, portfoliosLoaded, accountsLoaded, accounts, portfolios]);
+   const statusFilter =
+     activityUrlFilters.statusFilter ?? (hasActivityUrlFilters ? "all" : persistedStatusFilter);
+   // Health Center deeplinks can scope the list to specific activity types / a date
+@@ -352,10 +370,6 @@ const ActivityPage = ({ initialAction }: ActivityPageProps) => {
+     [debouncedUpdateSearch, hasActivityUrlFilters, materializeInvestmentFilters, setSearchInput],
+   );
+ 
+-  const { data: accounts = [] } = useQuery<Account[], Error>({
+-    queryKey: [QueryKeys.ACCOUNTS],
+-    queryFn: () => getAccounts(),
+-  });
+   const isDatagridView = viewMode === "datagrid";
+   const shouldUseDatagridView = isDatagridView && !isCompactTableViewport;
+ 
+diff --git a/apps/frontend/src/pages/dashboard/use-dashboard-portfolio.test.tsx b/apps/frontend/src/pages/dashboard/use-dashboard-portfolio.test.tsx
+index 3374636..246ecc7 100644
+--- a/apps/frontend/src/pages/dashboard/use-dashboard-portfolio.test.tsx
++++ b/apps/frontend/src/pages/dashboard/use-dashboard-portfolio.test.tsx
+@@ -1,6 +1,7 @@
+ import { act, renderHook } from "@testing-library/react";
+ import { beforeEach, describe, expect, it, vi } from "vitest";
+ import { toast } from "sonner";
++import * as profiles from "@/features/profiles/logical-profiles";
+ import { usePortfolios } from "@/hooks/use-portfolios";
+ import type { PortfolioWithAccounts } from "@/lib/types";
+ import { useDashboardPortfolio } from "./use-dashboard-portfolio";
+@@ -88,6 +89,23 @@ describe("useDashboardPortfolio", () => {
+     expect(localStorage.getItem(key)).toBe("null");
+     expect(toast.info).toHaveBeenCalledWith(expect.stringContaining("Showing all accounts"));
+   });
++  it("falls back inside a narrowed view without deleting an unavailable preference", () => {
++    const mock = vi
++      .spyOn(profiles, "logicalProfiles")
++      .mockReturnValue({ selected: "varun", options: ["varun"] });
++    try {
++      localStorage.setItem(key, JSON.stringify(portfolio.id));
++      inventory({ data: [{ ...portfolio, accountIds: [] }] });
++      const hook = renderHook(useDashboardPortfolio);
++      expect(hook.result.current.scope).toEqual({ type: "all" });
++      expect(localStorage.getItem(key)).toBe(JSON.stringify(portfolio.id));
++      inventory();
++      hook.rerender();
++      expect(hook.result.current.scope).toEqual({ type: "portfolio", portfolioId: portfolio.id });
++    } finally {
++      mock.mockRestore();
++    }
++  });
+   it("keeps an existing portfolio with no accounts selected", () => {
+     localStorage.setItem(key, JSON.stringify(portfolio.id));
+     inventory({ data: [{ ...portfolio, accountIds: [] }] });
+diff --git a/apps/frontend/src/pages/dashboard/use-dashboard-portfolio.ts b/apps/frontend/src/pages/dashboard/use-dashboard-portfolio.ts
+index 1f87180..1ff5553 100644
+--- a/apps/frontend/src/pages/dashboard/use-dashboard-portfolio.ts
++++ b/apps/frontend/src/pages/dashboard/use-dashboard-portfolio.ts
+@@ -1,6 +1,7 @@
+ import { useEffect, useMemo } from "react";
+ import { useTranslation } from "react-i18next";
+ import { toast } from "sonner";
++import { logicalProfiles } from "@/features/profiles/logical-profiles";
+ import { usePersistentState } from "@/hooks/use-persistent-state";
+ import { usePortfolios } from "@/hooks/use-portfolios";
+ import type { AccountScope } from "@/lib/types";
+@@ -13,16 +14,20 @@ export function useDashboardPortfolio() {
+   );
+   const portfolioId = typeof storedPortfolioId === "string" ? storedPortfolioId : null;
+   const { data: portfolios = [], isPending, isSuccess, error, refetch } = usePortfolios();
+-  const portfolio = portfolios.find((item) => item.id === portfolioId);
++  const selected = logicalProfiles()?.selected;
++  const narrowed = Boolean(selected && selected !== "all");
++  const portfolio = portfolios.find(
++    (item) => item.id === portfolioId && (!narrowed || item.accountIds.length > 0),
++  );
+ 
+   // Reconcile the saved preference only after a successful inventory read.
+   // A loading/error response must not discard a user's selection.
+   useEffect(() => {
+-    if (portfolioId && isSuccess && !portfolio) {
++    if (!narrowed && portfolioId && isSuccess && !portfolio) {
+       setPortfolioId(null);
+       toast.info(t("dashboard:portfolio_filter.unavailable"));
+     }
+-  }, [portfolioId, isSuccess, portfolio, setPortfolioId, t]);
++  }, [portfolioId, isSuccess, portfolio, setPortfolioId, t, narrowed]);
+ 
+   const scope = useMemo<AccountScope>(
+     () =>
+diff --git a/apps/frontend/src/pages/layouts/app-layout.tsx b/apps/frontend/src/pages/layouts/app-layout.tsx
+index 046ff77..8bb53c0 100644
+--- a/apps/frontend/src/pages/layouts/app-layout.tsx
++++ b/apps/frontend/src/pages/layouts/app-layout.tsx
+@@ -5,6 +5,7 @@ import AppLauncher from "@/components/app-launcher";
+ import { MobileLoadingIndicator } from "@/components/mobile-loading-indicator";
+ import { UpdateDialog } from "@/components/update-dialog";
+ import { PortfolioSyncProvider } from "@/context/portfolio-sync-context";
++import { LogicalProfileSelector } from "@/features/profiles/logical-profile-selector";
+ import { MobileSyncAttentionBanner } from "@/features/devices-sync/components";
+ import { useLocalDeviceSyncStatus } from "@/features/devices-sync/hooks";
+ import { useActiveAppSyncTrigger } from "@/features/devices-sync/hooks/use-active-app-sync-trigger";
+@@ -135,6 +136,7 @@ const AppLayoutContent = () => {
+                   className="draggable pointer-events-auto absolute inset-x-0 top-0 z-50 h-6 cursor-grab opacity-0"
+                 ></div>
+               )}
++              <LogicalProfileSelector />
+               {shouldUseMobileNavigation && <MobileSyncAttentionBanner />}
+               {shouldUseMobileNavigation ? (
+                 <MobileNavigationContainer />
+diff --git a/apps/server/src/api.rs b/apps/server/src/api.rs
+index 47bae44..b91e340 100644
+--- a/apps/server/src/api.rs
++++ b/apps/server/src/api.rs
+@@ -56,6 +56,7 @@ mod health;
+ mod holdings;
+ mod institutions;
+ mod limits;
++mod logical_profiles;
+ mod market_data;
+ mod net_worth;
+ mod performance;
+@@ -194,6 +195,7 @@ fn app_router_with_profiles(
+     // Compose all protected routes from individual modules
+     #[allow(unused_mut)]
+     let mut protected_api = Router::new()
++        .route("/logical-profiles", get(logical_profiles::options))
+         .merge(accounts::router())
+         .merge(portfolios::router())
+         .merge(settings::router())
+@@ -246,6 +248,7 @@ fn app_router_with_profiles(
+     );
+ 
+     let protected_api = protected_api
++        .layer(middleware::from_fn(logical_profiles::scope))
+         .layer(middleware::from_fn_with_state(
+             profiles.clone(),
+             crate::profiles::admit,
+diff --git a/apps/server/src/api/goals.rs b/apps/server/src/api/goals.rs
+index ce69da4..8401afc 100644
+--- a/apps/server/src/api/goals.rs
++++ b/apps/server/src/api/goals.rs
+@@ -336,10 +336,12 @@ where
+     T: Send + 'static,
+     F: FnOnce() -> T + Send + 'static,
+ {
+-    tokio::task::spawn_blocking(task).await.map_err(|err| {
+-        tracing::error!("Retirement calculation task failed: {err}");
+-        ApiError::Internal(format!("Retirement calculation task failed: {err}"))
+-    })
++    tokio::task::spawn_blocking(wealthfolio_core::profiles::report_work(task))
++        .await
++        .map_err(|err| {
++            tracing::error!("Retirement calculation task failed: {err}");
++            ApiError::Internal(format!("Retirement calculation task failed: {err}"))
++        })
+ }
+ 
+ async fn retirement_projection(
+diff --git a/apps/server/src/api/logical_profiles.rs b/apps/server/src/api/logical_profiles.rs
+new file mode 100644
+index 0000000..406c28f
+--- /dev/null
++++ b/apps/server/src/api/logical_profiles.rs
+@@ -0,0 +1,222 @@
++//! Optional household filters within one authenticated native profile.
++//! These are a reporting preference, never an authorization mechanism.
++use crate::main_lib::AppState;
++use axum::{
++    body::Body,
++    http::{Method, Request, StatusCode},
++    middleware::Next,
++    response::Response,
++    Extension, Json,
++};
++use serde_json::{json, Value};
++use std::{collections::HashSet, sync::Arc};
++use wealthfolio_core::accounts::AccountServiceTrait;
++use wealthfolio_core::profiles::REPORT_READER;
++use wealthfolio_storage_sqlite::db::logical_profiles::Mapping;
++
++fn configured(state: &AppState) -> Option<String> {
++    let path = std::env::var("WF_PROFILE_SOCKET")
++        .ok()
++        .filter(|p| !p.is_empty())?;
++    if let Ok(id) = std::env::var("WF_LOGICAL_NATIVE_ID") {
++        if std::path::Path::new(state.db_access.path())
++            .parent()?
++            .file_name()?
++            != id.as_str()
++        {
++            return None;
++        }
++    }
++    Some(path)
++}
++
++#[cfg(unix)]
++async fn mapping(path: String) -> Result<Mapping, StatusCode> {
++    #[derive(serde::Deserialize)]
++    struct Settings {
++        default_profile: String,
++        profile_accounts: std::collections::BTreeMap<String, String>,
++    }
++    let unavailable = StatusCode::SERVICE_UNAVAILABLE;
++    let config = reqwest::Client::builder()
++        .unix_socket(std::path::PathBuf::from(path))
++        .no_proxy()
++        .redirect(reqwest::redirect::Policy::none())
++        .timeout(std::time::Duration::from_secs(3))
++        .build()
++        .map_err(|_| unavailable)?
++        .get("http://localhost/mapping")
++        .send()
++        .await
++        .map_err(|_| unavailable)?
++        .error_for_status()
++        .map_err(|_| unavailable)?
++        .json::<Settings>()
++        .await
++        .map_err(|_| unavailable)?;
++    Mapping::new(config.default_profile, config.profile_accounts).map_err(|_| unavailable)
++}
++
++#[cfg(not(unix))]
++async fn mapping(_: String) -> Result<Mapping, StatusCode> {
++    Err(StatusCode::SERVICE_UNAVAILABLE)
++}
++
++pub async fn options(
++    Extension(state): Extension<Arc<AppState>>,
++) -> Result<Json<Value>, StatusCode> {
++    let Some(path) = configured(&state) else {
++        return Ok(Json(json!({"profiles":[]})));
++    };
++    let mapping = mapping(path).await?;
++    Ok(Json(
++        json!({"profiles":mapping.profiles,"default_profile":mapping.default_profile,
++                   "admin_url":std::env::var("WF_REPORT_ADMIN_URL").ok()}),
++    ))
++}
++
++#[derive(Clone)]
++pub(super) struct VisibleAccounts(pub HashSet<String>);
++
++fn report(method: &Method, path: &str) -> bool {
++    let path = path.strip_prefix("/api/v1").unwrap_or(path);
++    if method == Method::GET {
++        return matches!(
++            path.split('/').nth(1),
++            Some(
++                "accounts"
++                    | "portfolios"
++                    | "holdings"
++                    | "valuations"
++                    | "allocations"
++                    | "allocation-targets"
++                    | "health"
++                    | "snapshots"
++                    | "net-worth"
++                    | "alternative-holdings"
++                    | "alternative-assets"
++                    | "loans"
++                    | "income"
++                    | "activities"
++                    | "goals"
++                    | "assets"
++                    | "limits"
++                    | "spending"
++                    | "utilities"
++                    | "taxonomies"
++                    | "performance"
++            )
++        );
++    }
++    method == Method::POST
++        && (path.ends_with("/query")
++            || path.starts_with("/performance/")
++            || (path.starts_with("/allocation-targets/")
++                && (path.ends_with("/drift")
++                    || path.starts_with("/allocation-targets/worksheet/")))
++            || path.starts_with("/goals/retirement/")
++            || matches!(
++                path,
++                "/activities/search"
++                    | "/spending/cash-activities/search"
++                    | "/health/check"
++                    | "/spending/report"
++                    | "/spending/insight"
++                    | "/spending/event-spending-summaries"
++                    | "/spending/rules/preview"
++                    | "/spending/rules/preview-counts"
++                    | "/goals/save-up/preview"
++                    | "/loans/calculate"
++                    | "/loans/preview"
++            ))
++}
++
++pub async fn scope(
++    Extension(state): Extension<Arc<AppState>>,
++    mut req: Request<Body>,
++    next: Next,
++) -> Result<Response, StatusCode> {
++    let Some(raw) = req.headers().get("x-wf-logical-profiles") else {
++        return Ok(next.run(req).await);
++    };
++    let selected = raw
++        .to_str()
++        .map_err(|_| StatusCode::BAD_REQUEST)?
++        .to_owned();
++    let edit_portfolio = req.method() == Method::PUT && req.uri().path().contains("/portfolios/");
++    if selected == "all" || !(edit_portfolio || report(req.method(), req.uri().path())) {
++        return Ok(next.run(req).await);
++    }
++    let Some(path) = configured(&state) else {
++        return Err(StatusCode::BAD_REQUEST);
++    };
++    let mapping = mapping(path).await?;
++    let runtime = state.clone();
++    let reader = tokio::task::spawn_blocking(move || {
++        if !mapping.valid(&selected) {
++            return Err(StatusCode::BAD_REQUEST);
++        }
++        runtime
++            .report_pools
++            .reader(
++                &runtime.db_access,
++                runtime._database_owner.clone(),
++                &mapping,
++                &selected,
++            )
++            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
++    })
++    .await
++    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)??;
++    if edit_portfolio {
++        // Preserve hidden membership on edits; the write still uses the original service.
++        let visible = REPORT_READER
++            .sync_scope(reader, || state.account_service.get_all_accounts())
++            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
++        req.extensions_mut()
++            .insert(VisibleAccounts(visible.into_iter().map(|a| a.id).collect()));
++        return Ok(next.run(req).await);
++    }
++    Ok(REPORT_READER.scope(reader, next.run(req)).await)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn scopes_reports_without_filtering_imports_or_background_updates() {
++        for path in [
++            "/api/v1/net-worth/history",
++            "/accounts",
++            "/utilities/export/activities/csv",
++            "/health/status",
++            "/portfolios",
++            "/snapshots",
++        ] {
++            assert!(report(&Method::GET, path));
++        }
++        for path in [
++            "/activities/search",
++            "/health/check",
++            "/allocation-targets/id/drift",
++            "/allocation-targets/worksheet/calculate",
++            "/holdings/query",
++            "/performance/summary",
++            "/valuations/current/query",
++            "/spending/report",
++        ] {
++            assert!(report(&Method::POST, path));
++        }
++        for path in [
++            "/portfolio/recalculate",
++            "/accounts",
++            "/health/fix",
++            "/allocation-targets/id/weights",
++            "/activities/import",
++            "/snapshots",
++            "/portfolio/update",
++        ] {
++            assert!(!report(&Method::POST, path));
++        }
++    }
++}
+diff --git a/apps/server/src/api/portfolios.rs b/apps/server/src/api/portfolios.rs
+index 9ade022..6687df3 100644
+--- a/apps/server/src/api/portfolios.rs
++++ b/apps/server/src/api/portfolios.rs
+@@ -30,10 +30,24 @@ async fn create_portfolio(
+ async fn update_portfolio(
+     Path(id): Path<String>,
+     axum::Extension(state): axum::Extension<Arc<AppState>>,
++    visible: Option<axum::Extension<super::logical_profiles::VisibleAccounts>>,
+     Json(mut payload): Json<PortfolioUpdate>,
+ ) -> ApiResult<Json<PortfolioWithAccounts>> {
++    if let Some(axum::Extension(visible)) = &visible {
++        let prior = state.portfolio_service.get_portfolio(&id)?;
++        payload.account_ids.retain(|aid| visible.0.contains(aid));
++        payload.account_ids.extend(
++            prior
++                .account_ids
++                .into_iter()
++                .filter(|aid| !visible.0.contains(aid)),
++        );
++    }
+     payload.id = id;
+-    let updated = state.portfolio_service.update_portfolio(payload).await?;
++    let mut updated = state.portfolio_service.update_portfolio(payload).await?;
++    if let Some(axum::Extension(visible)) = visible {
++        updated.account_ids.retain(|aid| visible.0.contains(aid));
++    }
+     Ok(Json(updated))
+ }
+ 
+diff --git a/apps/server/src/main_lib.rs b/apps/server/src/main_lib.rs
+index 87e3242..5c1c35f 100644
+--- a/apps/server/src/main_lib.rs
++++ b/apps/server/src/main_lib.rs
+@@ -129,6 +129,7 @@ pub struct AppState {
+     pub db_path: String,
+     /// Path plus key for the live database, so backups apply `PRAGMA key`.
+     pub db_access: db::DbAccess,
++    pub(crate) report_pools: db::logical_profiles::ReportPools,
+     pub database_key: Arc<db::DbEncryptionKey>,
+     pub secret_store: Arc<dyn SecretStore>,
+     pub event_bus: EventBus,
+@@ -1254,6 +1255,7 @@ async fn initialize_profile_state(
+         data_root,
+         db_path,
+         db_access,
++        report_pools: Default::default(),
+         database_key: Arc::new(db::DbEncryptionKey::from_bytes(&config.database_key)),
+         _database_owner: Arc::clone(database_owner),
+         secret_store,
+diff --git a/crates/core/src/health/service.rs b/crates/core/src/health/service.rs
+index 7e2c9ae..6e24331 100644
+--- a/crates/core/src/health/service.rs
++++ b/crates/core/src/health/service.rs
+@@ -366,7 +366,8 @@ impl HealthService {
+         let mut status = HealthStatus::from_issues(filtered_issues);
+         status.dismissed_issues = dismissed_issues;
+ 
+-        {
++        // The shared status cache describes the whole native profile.
++        if crate::profiles::REPORT_READER.try_with(|_| ()).is_err() {
+             let mut cache = self.cache.write().await;
+             if cache.generation == generation {
+                 cache.entry = Some(CachedStatus {
+@@ -2639,6 +2640,9 @@ impl HealthServiceTrait for HealthService {
+     }
+ 
+     async fn get_cached_status(&self) -> Option<HealthStatus> {
++        if crate::profiles::REPORT_READER.try_with(|_| ()).is_ok() {
++            return None;
++        }
+         let cache = self.cache.read().await;
+         cache.entry.as_ref().map(|c| {
+             let mut status = c.status.clone();
+diff --git a/crates/core/src/portfolio/coordinator/mod.rs b/crates/core/src/portfolio/coordinator/mod.rs
+index 9d50540..ec7338f 100644
+--- a/crates/core/src/portfolio/coordinator/mod.rs
++++ b/crates/core/src/portfolio/coordinator/mod.rs
+@@ -710,11 +710,13 @@ impl PortfolioCoordinator {
+ pub(crate) async fn blocking<T: Send + 'static>(
+     work: impl FnOnce() -> Result<T> + Send + 'static,
+ ) -> Result<T> {
+-    tokio::task::spawn_blocking(work).await.unwrap_or_else(|_| {
+-        Err(Error::Unexpected(
+-            "Portfolio calculation stopped unexpectedly".to_string(),
+-        ))
+-    })
++    tokio::task::spawn_blocking(crate::profiles::report_work(work))
++        .await
++        .unwrap_or_else(|_| {
++            Err(Error::Unexpected(
++                "Portfolio calculation stopped unexpectedly".to_string(),
++            ))
++        })
+ }
+ 
+ impl PortfolioCoordinator {
+diff --git a/crates/core/src/profiles/mod.rs b/crates/core/src/profiles/mod.rs
+index 474281d..a60d69f 100644
+--- a/crates/core/src/profiles/mod.rs
++++ b/crates/core/src/profiles/mod.rs
+@@ -243,3 +243,18 @@ impl SecretStore for ScopedSecretStore {
+ 
+ mod auth_flow;
+ pub use auth_flow::ProfileAuthFlows;
++
++// A report may supply an isolated, read-only repository context. Native session
++// admission remains independent. Background jobs and writers never inherit it.
++tokio::task_local! {
++    pub static REPORT_READER: Arc<dyn std::any::Any + Send + Sync>;
++}
++
++/// Only forward the request's read context to work awaited by this report.
++pub fn report_work<T>(work: impl FnOnce() -> T + Send) -> impl FnOnce() -> T + Send {
++    let reader = REPORT_READER.try_with(Arc::clone).ok();
++    move || match reader {
++        Some(reader) => REPORT_READER.sync_scope(reader, work),
++        None => work(),
++    }
++}
+diff --git a/crates/storage-sqlite/src/db/logical_profiles.rs b/crates/storage-sqlite/src/db/logical_profiles.rs
+new file mode 100644
+index 0000000..818d986
+--- /dev/null
++++ b/crates/storage-sqlite/src/db/logical_profiles.rs
+@@ -0,0 +1,280 @@
++//! Read-only report pools. A filter belongs to exactly one native profile and
++//! one current set of mapping exceptions. No TEMP state enters a writer or the
++//! normal pool, even on errors, concurrent requests, or cancelled futures.
++use super::{ConnectionCustomizer, DatabaseOwner, DbAccess, DbPool};
++use diesel::connection::SimpleConnection;
++use diesel::r2d2::{self, ConnectionManager, CustomizeConnection};
++use diesel::{RunQueryDsl, SqliteConnection};
++use std::collections::{BTreeMap, BTreeSet};
++use std::sync::{Arc, Mutex};
++use std::time::Duration;
++
++#[derive(Default)]
++pub struct ReportPools(Mutex<Vec<(Filter, Arc<DbPool>)>>);
++
++#[derive(Clone, PartialEq, Eq)]
++struct Filter {
++    include_default: bool,
++    exceptions: Vec<String>,
++}
++
++pub struct Mapping {
++    pub default_profile: String,
++    pub profiles: BTreeSet<String>,
++    assignments: BTreeMap<String, String>,
++}
++
++impl Mapping {
++    pub fn new(
++        default_profile: String,
++        assignments: BTreeMap<String, String>,
++    ) -> anyhow::Result<Self> {
++        let mut profiles = BTreeSet::from([
++            default_profile.clone(),
++            "moye".into(),
++            "varun".into(),
++            "charan".into(),
++        ]);
++        profiles.extend(assignments.values().cloned());
++        anyhow::ensure!(profiles.iter().all(|p| !p.is_empty()
++            && p != "all"
++            && p.bytes()
++                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')));
++        Ok(Self {
++            default_profile,
++            profiles,
++            assignments,
++        })
++    }
++
++    pub fn valid(&self, selection: &str) -> bool {
++        selection == "all" || selection.split(',').all(|p| self.profiles.contains(p))
++    }
++
++    fn filter(&self, selection: &str) -> Filter {
++        let selected: BTreeSet<&str> = selection.split(',').collect();
++        let include_default = selected.contains(self.default_profile.as_str());
++        let exceptions = self
++            .assignments
++            .iter()
++            .filter(|(_, p)| selected.contains(p.as_str()) != include_default)
++            .map(|(name, _)| name.clone())
++            .collect();
++        Filter {
++            include_default,
++            exceptions,
++        }
++    }
++}
++
++impl ReportPools {
++    pub fn reader(
++        &self,
++        access: &DbAccess,
++        owner: Arc<DatabaseOwner>,
++        mapping: &Mapping,
++        selection: &str,
++    ) -> anyhow::Result<Arc<DbPool>> {
++        anyhow::ensure!(selection != "all" && mapping.valid(selection));
++        let filter = mapping.filter(selection);
++        let mut pools = self
++            .0
++            .lock()
++            .map_err(|_| anyhow::anyhow!("Report pool unavailable"))?;
++        if let Some((_, pool)) = pools.iter().find(|(f, _)| *f == filter) {
++            return Ok(pool.clone());
++        }
++        owner.check_path(access.path())?;
++        let manager = ConnectionManager::<SqliteConnection>::new(access.path());
++        let pool = Arc::new(
++            r2d2::Pool::builder()
++                .max_size(4)
++                .min_idle(Some(1))
++                .connection_timeout(Duration::from_secs(8))
++                .connection_customizer(Box::new(ReportConnection {
++                    base: ConnectionCustomizer {
++                        key: access.key.clone(),
++                        owner: Some(owner),
++                    },
++                    filter: filter.clone(),
++                }))
++                .build(manager)?,
++        );
++        if pools.len() >= 8 {
++            pools.remove(0);
++        }
++        pools.push((filter, pool.clone()));
++        Ok(pool)
++    }
++}
++
++struct ReportConnection {
++    base: ConnectionCustomizer,
++    filter: Filter,
++}
++
++impl std::fmt::Debug for ReportConnection {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.write_str("ReportConnection")
++    }
++}
++
++impl CustomizeConnection<SqliteConnection, r2d2::Error> for ReportConnection {
++    fn on_acquire(&self, conn: &mut SqliteConnection) -> Result<(), r2d2::Error> {
++        self.base.on_acquire(conn)?;
++        self.filter.install(conn).map_err(r2d2::Error::QueryError)
++    }
++}
++
++impl Filter {
++    fn install(&self, conn: &mut SqliteConnection) -> diesel::QueryResult<()> {
++        conn.batch_execute("CREATE TEMP TABLE wf_names(name TEXT PRIMARY KEY) WITHOUT ROWID;")?;
++        for name in &self.exceptions {
++            diesel::sql_query("INSERT INTO temp.wf_names(name) VALUES (?)")
++                .bind::<diesel::sql_types::Text, _>(name)
++                .execute(conn)?;
++        }
++        let membership = if self.include_default { "NOT IN" } else { "IN" };
++        conn.batch_execute(&format!(
++            "CREATE TEMP VIEW accounts AS SELECT * FROM main.accounts
++            WHERE name COLLATE BINARY {membership} (SELECT name FROM temp.wf_names);"
++        ))?;
++        for table in [
++            "activities",
++            "daily_account_valuation",
++            "holdings_snapshots",
++            "lots",
++            "lot_disposals",
++            "goals_allocation",
++            "portfolio_accounts",
++            "import_runs",
++            "import_account_templates",
++        ] {
++            conn.batch_execute(&format!(
++                "CREATE TEMP VIEW {table} AS SELECT * FROM main.{table}
++                WHERE account_id IN (SELECT id FROM temp.accounts);"
++            ))?;
++        }
++        conn.batch_execute(
++            "CREATE TEMP VIEW snapshot_positions AS SELECT * FROM main.snapshot_positions
++            WHERE snapshot_id IN (SELECT id FROM temp.holdings_snapshots);",
++        )?;
++        for table in [
++            "activity_taxonomy_assignments",
++            "spending_activity_events",
++            "spending_activity_splits",
++            "spending_activity_payees",
++        ] {
++            conn.batch_execute(&format!(
++                "CREATE TEMP VIEW {table} AS SELECT * FROM main.{table}
++                WHERE activity_id IN (SELECT id FROM temp.activities);"
++            ))?;
++        }
++        // A native property or debt can carry its original account ID after a
++        // migration. Follow the live assignment even if the asset is renamed.
++        // Standalone personal assets without a source belong to the default.
++        let fallback = i32::from(self.include_default);
++        conn.batch_execute(&format!(
++            "CREATE TEMP VIEW assets AS SELECT * FROM main.assets
++             WHERE kind IN ('INVESTMENT','FX','PRIVATE_EQUITY') OR
++               COALESCE((SELECT a.name COLLATE BINARY {membership} (SELECT name FROM temp.wf_names)
++                         FROM main.accounts a WHERE a.id =
++                         CASE WHEN json_valid(main.assets.metadata)
++                              THEN json_extract(main.assets.metadata,'$.source_account_id') END),
++                        {fallback});"
++        ))?;
++        conn.batch_execute("PRAGMA query_only=ON;")
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use diesel::prelude::*;
++    use wealthfolio_core::profiles::REPORT_READER;
++
++    #[test]
++    fn logical_profiles_resolve_live_assignments_and_keep_the_base_pool_intact() {
++        let root = tempfile::tempdir().unwrap();
++        let mut mappings = BTreeMap::from([
++            ("V".to_string(), "varun".to_string()),
++            ("C".to_string(), "charan".to_string()),
++        ]);
++        let mapping = Mapping::new("moye".into(), mappings.clone()).unwrap();
++        assert!(!mapping.valid(""));
++        assert!(!mapping.valid("moye,unknown"));
++        assert!(mapping.valid("all"));
++        let path = root.path().join("app.db");
++        let access = DbAccess::plaintext(path.to_str().unwrap());
++        let owner = Arc::new(DatabaseOwner::acquire(access.path()).unwrap());
++        let base = access.create_pool_with_owner(owner.clone()).unwrap();
++        super::super::get_connection(&base)
++            .unwrap()
++            .batch_execute(
++                "
++            CREATE TABLE accounts(id TEXT PRIMARY KEY,name TEXT);
++            INSERT INTO accounts VALUES('1','M'),('2','V'),('3','C');
++            CREATE TABLE assets(id TEXT PRIMARY KEY,kind TEXT,metadata TEXT);
++            INSERT INTO assets VALUES('M','PROPERTY',NULL),
++                ('V','LIABILITY','{\"source_account_id\":\"2\"}'),
++                ('C','PROPERTY','{\"source_account_id\":\"3\"}');
++            CREATE TABLE activities(id TEXT, account_id TEXT);
++            INSERT INTO activities VALUES('1','1'),('2','2'),('3','3');",
++            )
++            .unwrap();
++        let pools = ReportPools::default();
++        let names = || {
++            let mut conn = super::super::get_connection(&base).unwrap();
++            crate::schema::accounts::table
++                .order(crate::schema::accounts::name)
++                .select(crate::schema::accounts::name)
++                .load::<String>(&mut conn)
++                .unwrap()
++                .join("")
++        };
++        for (choice, expected) in [
++            ("moye", "M"),
++            ("varun", "V"),
++            ("charan", "C"),
++            ("varun,charan", "CV"),
++            ("moye,varun", "MV"),
++            ("moye,charan", "CM"),
++            ("charan,moye,varun", "CMV"),
++        ] {
++            let scoped = pools
++                .reader(&access, owner.clone(), &mapping, choice)
++                .unwrap();
++            REPORT_READER.sync_scope(scoped, || {
++                assert_eq!(names(), expected);
++                let mut conn = super::super::get_connection(&base).unwrap();
++                assert_eq!(
++                    crate::schema::activities::table
++                        .count()
++                        .get_result::<i64>(&mut conn)
++                        .unwrap(),
++                    expected.len() as i64
++                );
++                assert_eq!(
++                    crate::schema::assets::table
++                        .order(crate::schema::assets::id)
++                        .select(crate::schema::assets::id)
++                        .load::<String>(&mut conn)
++                        .unwrap()
++                        .join(""),
++                    expected
++                );
++                assert!(conn.batch_execute("DELETE FROM main.accounts").is_err());
++                let task = wealthfolio_core::profiles::report_work(names);
++                assert_eq!(
++                    std::thread::scope(|s| s.spawn(task).join().unwrap()),
++                    expected
++                );
++            });
++            assert_eq!(names(), "CMV");
++        }
++        mappings.insert("V".into(), "charan".into());
++        let changed = Mapping::new("moye".into(), mappings).unwrap();
++        let scoped = pools.reader(&access, owner, &changed, "charan").unwrap();
++        assert_eq!(REPORT_READER.sync_scope(scoped, names), "CV");
++    }
++}
+diff --git a/crates/storage-sqlite/src/db/mod.rs b/crates/storage-sqlite/src/db/mod.rs
+index 4071cfe..c99fd81 100644
+--- a/crates/storage-sqlite/src/db/mod.rs
++++ b/crates/storage-sqlite/src/db/mod.rs
+@@ -41,6 +41,7 @@ pub type DbConnection = PooledConnection<ConnectionManager<SqliteConnection>>;
+ pub mod cloud_backups;
+ pub mod encryption;
+ pub mod imports;
++pub mod logical_profiles;
+ pub mod maintenance;
+ mod ownership;
+ pub mod portable;
+@@ -2335,6 +2336,12 @@ pub fn backup_database(access: &DbAccess, app_data_dir: &str) -> Result<String>
+ 
+ /// Gets a connection from the pool
+ pub fn get_connection(pool: &Pool<ConnectionManager<SqliteConnection>>) -> Result<DbConnection> {
++    if let Ok(reader) = wealthfolio_core::profiles::REPORT_READER.try_with(Arc::clone) {
++        let scoped = reader
++            .downcast_ref::<DbPool>()
++            .ok_or_else(|| Error::Unexpected("Invalid report context".into()))?;
++        return Ok(scoped.get().map_err(StorageError::from)?);
++    }
+     Ok(pool.get().map_err(StorageError::from)?)
+ }
+ 

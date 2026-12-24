@@ -1,0 +1,484 @@
+diff --git a/crates/core/src/portfolio/coordinator/facts.rs b/crates/core/src/portfolio/coordinator/facts.rs
+index 8328b3f..7e804d7 100644
+--- a/crates/core/src/portfolio/coordinator/facts.rs
++++ b/crates/core/src/portfolio/coordinator/facts.rs
+@@ -370,6 +370,9 @@ pub(crate) fn raw_activity(a: &Activity) -> RawActivity {
+         source_group_id: a.source_group_id.clone(),
+         external_transfer: a.explicit_external_transfer(),
+         broker_lot_allocation: broker_lot_allocation(a.metadata.as_ref()),
++        broker_tax_lot: a.metadata.as_ref().and_then(|v| v.get("brokerTaxLotV1")).map(|v| {
++            serde_json::from_value(v.clone()).unwrap_or(wealthfolio_portfolio_engine::model::BrokerTaxLot::Invalid)
++        }),
+         source_system: a.source_system.clone(),
+         is_user_modified: a.is_user_modified,
+         updated_at: a.updated_at,
+diff --git a/crates/portfolio-engine/benches/scale.rs b/crates/portfolio-engine/benches/scale.rs
+index 656e5fe..3c487c8 100644
+--- a/crates/portfolio-engine/benches/scale.rs
++++ b/crates/portfolio-engine/benches/scale.rs
+@@ -73,6 +73,7 @@ fn generated_facts() -> RawFacts {
+             source_group_id: None,
+             external_transfer: None,
+             broker_lot_allocation: None,
++            broker_tax_lot: None,
+             source_system: Some("CSV".to_string()),
+             is_user_modified: false,
+             updated_at: Utc.from_utc_datetime(&start.and_hms_opt(9, 0, 0).unwrap()),
+@@ -108,6 +109,7 @@ fn generated_facts() -> RawFacts {
+             source_group_id: None,
+             external_transfer: None,
+             broker_lot_allocation: None,
++            broker_tax_lot: None,
+             source_system: Some("CSV".to_string()),
+             is_user_modified: false,
+             updated_at: timestamp,
+diff --git a/crates/portfolio-engine/src/compile.rs b/crates/portfolio-engine/src/compile.rs
+index ec353ba..2021e1d 100644
+--- a/crates/portfolio-engine/src/compile.rs
++++ b/crates/portfolio-engine/src/compile.rs
+@@ -90,6 +90,7 @@ fn conversion_event(out_leg: &Activity, in_leg: &Activity, first: &Activity) ->
+     let asset = |leg: &Activity| leg.asset.clone().unwrap_or_else(|| AssetId::new(""));
+     EconomicEvent {
+         broker_lot_allocation: None,
++        broker_tax_lot: None,
+         id: EventId::new(out_leg.id.as_str()),
+         source: out_leg.id.clone(),
+         kind: ActivityKind::Adjustment,
+@@ -120,6 +121,7 @@ fn conversion_event(out_leg: &Activity, in_leg: &Activity, first: &Activity) ->
+ fn invalid_conversion_event(activity: &Activity, reason: &str) -> EconomicEvent {
+     EconomicEvent {
+         broker_lot_allocation: None,
++        broker_tax_lot: None,
+         id: EventId::new(activity.id.as_str()),
+         source: activity.id.clone(),
+         kind: activity.kind,
+@@ -223,12 +225,23 @@ fn compile_leg(leg: &Leg, account: &AccountFacts, facts: &CanonicalFacts) -> Eco
+         tax: activity.tax,
+     };
+     let action = action_for(activity, &mut diagnostics);
+-    let contribution = contribution_for(activity, facts);
+-    let flow = flow_for(activity, facts, multiplier, cash.as_ref(), &mut diagnostics);
++    // Corporate exchanges move existing basis and do not cross the account boundary.
++    let (contribution, flow) = if matches!(
++        activity.broker_tax_lot,
++        Some(BrokerTaxLot::Retire | BrokerTaxLot::Inherit { .. })
++    ) {
++        (Contribution::None, Flow::NONE)
++    } else {
++        (
++            contribution_for(activity, facts),
++            flow_for(activity, facts, multiplier, cash.as_ref(), &mut diagnostics),
++        )
++    };
+     let attribution = attribution_for(activity, account, &action, cash.as_ref());
+ 
+     EconomicEvent {
+         broker_lot_allocation: activity.broker_lot_allocation.clone(),
++        broker_tax_lot: activity.broker_tax_lot.clone(),
+         id: leg.event_id.clone(),
+         source: activity.id.clone(),
+         kind: activity.kind,
+@@ -697,6 +710,7 @@ mod tests {
+             source_group_id: None,
+             external_transfer: None,
+             broker_lot_allocation: None,
++            broker_tax_lot: None,
+             source_system: None,
+             is_user_modified: false,
+             created_at: Utc.with_ymd_and_hms(2025, 1, 1, 0, 0, 0).unwrap(),
+diff --git a/crates/portfolio-engine/src/model/canonical.rs b/crates/portfolio-engine/src/model/canonical.rs
+index 0f511eb..42c8810 100644
+--- a/crates/portfolio-engine/src/model/canonical.rs
++++ b/crates/portfolio-engine/src/model/canonical.rs
+@@ -254,6 +254,8 @@ pub struct Activity {
+     pub external_transfer: Option<bool>,
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+     pub broker_lot_allocation: Option<Vec<(String, Decimal)>>,
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub broker_tax_lot: Option<crate::model::BrokerTaxLot>,
+     /// Transfer of a non-cash asset (cash placeholders count as cash).
+     pub is_security_transfer: bool,
+     /// Provenance used to rank competing split rows (`resolve_surfaces`).
+diff --git a/crates/portfolio-engine/src/model/event.rs b/crates/portfolio-engine/src/model/event.rs
+index 0f1d339..9e00be7 100644
+--- a/crates/portfolio-engine/src/model/event.rs
++++ b/crates/portfolio-engine/src/model/event.rs
+@@ -21,6 +21,8 @@ pub struct EconomicEvent {
+     pub source: ActivityId,
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+     pub broker_lot_allocation: Option<Vec<(String, Decimal)>>,
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub broker_tax_lot: Option<crate::model::BrokerTaxLot>,
+     /// Effective kind of the leg (a composite's legs have their own kinds).
+     pub kind: ActivityKind,
+     pub account: AccountId,
+diff --git a/crates/portfolio-engine/src/model/facts.rs b/crates/portfolio-engine/src/model/facts.rs
+index f664416..ec67b7b 100644
+--- a/crates/portfolio-engine/src/model/facts.rs
++++ b/crates/portfolio-engine/src/model/facts.rs
+@@ -87,6 +87,8 @@ pub struct RawActivity {
+     pub external_transfer: Option<bool>,
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+     pub broker_lot_allocation: Option<Vec<(String, Decimal)>>,
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub broker_tax_lot: Option<crate::model::BrokerTaxLot>,
+     pub source_system: Option<String>,
+     pub is_user_modified: bool,
+     pub updated_at: DateTime<Utc>,
+@@ -151,3 +153,37 @@ pub struct RawObservedPosition {
+     #[serde(default, with = "crate::model::decimal_serde::option")]
+     pub cost_basis_base: Option<Decimal>,
+ }
++
++/// Optional, versioned instructions for a USD tax-basis ledger.
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
++#[serde(tag = "kind", deny_unknown_fields)]
++pub enum BrokerTaxLot {
++    Retire,
++    Inherit {
++        acquired: NaiveDate,
++    },
++    Sale {
++        parts: Vec<TaxPart>,
++        replacement: Option<Replacement>,
++    },
++    Invalid,
++}
++
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
++#[serde(deny_unknown_fields)]
++pub struct TaxPart {
++    pub acquired: NaiveDate,
++    pub quantity: Decimal,
++    pub basis: Decimal,
++    pub proceeds: Decimal,
++    pub disallowed: Decimal,
++}
++
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
++#[serde(deny_unknown_fields)]
++pub struct Replacement {
++    pub opening: String,
++    pub quantity: Decimal,
++    pub original: Decimal,
++    pub carried: Option<NaiveDate>,
++}
+diff --git a/crates/portfolio-engine/src/normalize.rs b/crates/portfolio-engine/src/normalize.rs
+index df9ddf7..9ddacf3 100644
+--- a/crates/portfolio-engine/src/normalize.rs
++++ b/crates/portfolio-engine/src/normalize.rs
+@@ -649,6 +649,7 @@ fn canonical_activity(
+             .filter(|g| !g.is_empty()),
+         external_transfer: raw.external_transfer,
+         broker_lot_allocation: raw.broker_lot_allocation.clone(),
++        broker_tax_lot: raw.broker_tax_lot.clone(),
+         is_security_transfer,
+         source_system: raw
+             .source_system
+@@ -1128,6 +1129,7 @@ mod tests {
+             source_group_id: None,
+             external_transfer: None,
+             broker_lot_allocation: None,
++            broker_tax_lot: None,
+             source_system: None,
+             is_user_modified: false,
+             created_at: Utc.with_ymd_and_hms(2025, 1, 1, 0, 0, 0).unwrap(),
+diff --git a/crates/portfolio-engine/src/project.rs b/crates/portfolio-engine/src/project.rs
+index ab2080b..fa66a58 100644
+--- a/crates/portfolio-engine/src/project.rs
++++ b/crates/portfolio-engine/src/project.rs
+@@ -1443,7 +1443,54 @@ impl Projector<'_> {
+                 effects,
+                 run,
+             ),
++        }?;
++        if let Some(plan) = &event.broker_tax_lot {
++            if self.base() != "USD"
++                || state.currency.as_str() != "USD"
++                || event.currency.as_str() != "USD"
++            {
++                return Err("broker tax instructions require USD".to_string().into());
++            }
++            let asset = match &event.action {
++                Action::Trade { asset, .. } | Action::SecurityTransfer { asset, .. } => asset,
++                _ => return Err("unexpected broker tax action".to_string().into()),
++            };
++            let position = state
++                .positions
++                .get_mut(asset)
++                .ok_or("missing tax position".to_string())?;
++            if position.currency.as_str() != "USD"
++                || position.contract_multiplier != Decimal::ONE
++                || self.method(&state.account) == CostBasisMethod::Wac
++            {
++                return Err("broker tax instructions require individual USD lots"
++                    .to_string()
++                    .into());
++            }
++            match plan {
++                BrokerTaxLot::Retire
++                    if event.kind == ActivityKind::TransferOut
++                        && self.pair(event).is_none()
++                        && position.quantity.is_zero() => {}
++                BrokerTaxLot::Inherit { acquired }
++                    if event.kind == ActivityKind::TransferIn
++                        && *acquired <= event.date
++                        && self.pair(event).is_none() =>
++                {
++                    let lot = position
++                        .lots
++                        .iter_mut()
++                        .find(|l| l.id == event.id.as_str())
++                        .ok_or("missing inherited lot".to_string())?;
++                    lot.acquisition_date = *acquired;
++                }
++                BrokerTaxLot::Sale { parts, replacement } if event.kind == ActivityKind::Sell => {
++                    reconcile_sale(event, position, effects, parts, replacement.as_ref())?;
++                }
++                _ => return Err("invalid broker tax instruction".to_string().into()),
++            }
+         }
++        Ok(())
+     }
+ 
+     // ----------------------------------------------------------------- cash
+@@ -2335,8 +2382,10 @@ impl Projector<'_> {
+                 run,
+             )
+         };
+-        state.net_contribution += cost_basis_account;
+-        state.net_contribution_base += cost_basis_base;
++        if !matches!(event.broker_tax_lot, Some(BrokerTaxLot::Inherit { .. })) {
++            state.net_contribution += cost_basis_account;
++            state.net_contribution_base += cost_basis_base;
++        }
+ 
+         if paired && !fee.is_zero() {
+             if let Some(position) = state.positions.get_mut(asset) {
+@@ -2414,7 +2463,11 @@ impl Projector<'_> {
+             reduction.quantity_reduced,
+             run,
+         );
+-        if !position_currency.as_str().is_empty() {
++        if matches!(event.broker_tax_lot, Some(BrokerTaxLot::Retire)) {
++            if reduction.quantity_reduced != quantity {
++                return Err("shortfall retiring corporate lots".to_string().into());
++            }
++        } else if !position_currency.as_str().is_empty() {
+             let removed_account = self.lots_cost_basis_in(
+                 &reduction.removed_lots,
+                 position_currency.as_str(),
+@@ -4588,3 +4641,102 @@ pub fn lot_records(
+     });
+     records
+ }
++
++/// Allocate cents within a sale, never replace the trade's cash flow or quantity.
++/// Validation runs against the scratch state. Any inconsistency rejects the event.
++fn reconcile_sale(
++    event: &EconomicEvent,
++    position: &mut Position,
++    effects: &mut SideEffects,
++    parts: &[TaxPart],
++    replacement: Option<&Replacement>,
++) -> Result<(), ActivityRejection> {
++    let mut pending: Vec<_> = parts.iter().collect();
++    let mut wash = Decimal::ZERO;
++    let mut proceeds_delta = Decimal::ZERO;
++    let tolerance = Decimal::new(5, 2);
++    for d in effects.disposals.iter_mut().filter(|d| d.event == event.id) {
++        let remaining = position.lots.iter_mut().find(|l| l.id == d.lot_id);
++        let date = remaining
++            .as_ref()
++            .map(|l| l.acquisition_date)
++            .or_else(|| {
++                effects
++                    .closures
++                    .iter()
++                    .find(|l| l.lot_id == d.lot_id)
++                    .map(|l| l.open_date)
++            })
++            .ok_or("untraceable tax disposal".to_string())?;
++        let matches: Vec<_> = pending
++            .iter()
++            .enumerate()
++            .filter(|(_, p)| {
++                p.acquired == date
++                    && p.quantity == d.quantity
++                    && p.quantity > Decimal::ZERO
++                    && p.basis >= Decimal::ZERO
++                    && p.proceeds >= Decimal::ZERO
++                    && (p.basis - d.cost_basis).abs() <= tolerance
++                    && (p.proceeds - d.proceeds).abs() <= tolerance
++            })
++            .map(|(i, _)| i)
++            .collect();
++        if matches.len() != 1 || !d.cost_basis_base_known || !d.proceeds_base_known {
++            return Err("missing or ambiguous tax slice".to_string().into());
++        }
++        let p = pending.swap_remove(matches[0]);
++        if p.disallowed < Decimal::ZERO || p.disallowed > (p.basis - p.proceeds).max(Decimal::ZERO)
++        {
++            return Err("invalid disallowance".to_string().into());
++        }
++        wash += p.disallowed;
++        proceeds_delta += p.proceeds - d.proceeds;
++        if let Some(lot) = remaining {
++            lot.cost_basis += d.cost_basis - p.basis;
++            if lot.cost_basis < Decimal::ZERO {
++                return Err("negative remaining tax basis".to_string().into());
++            }
++        }
++        d.cost_basis = p.basis;
++        d.cost_basis_base = p.basis;
++        d.proceeds = p.proceeds;
++        d.proceeds_base = p.proceeds;
++        d.realized_pnl = p.proceeds - p.basis + p.disallowed;
++        d.realized_pnl_base = d.realized_pnl;
++    }
++    if parts.is_empty()
++        || !pending.is_empty()
++        || proceeds_delta.round_dp(2) != Decimal::ZERO
++        || replacement.is_some() == wash.is_zero()
++    {
++        return Err("unbalanced broker sale".to_string().into());
++    }
++    if let Some(r) = replacement {
++        let lot = position
++            .lots
++            .iter_mut()
++            .find(|l| l.id == r.opening)
++            .ok_or("missing replacement".to_string())?;
++        if lot.quantity != r.quantity
++            || lot.quantity <= Decimal::ZERO
++            || lot.split_ratio != Decimal::ONE
++            || (lot.cost_basis - r.original).abs() >= Decimal::new(5, 3)
++            || !(0..=30).contains(&(event.date - lot.acquisition_date).num_days())
++            || effects.disposals.iter().any(|d| d.lot_id == r.opening)
++        {
++            return Err("invalid replacement lot".to_string().into());
++        }
++        lot.cost_basis = r.original + wash;
++        if let Some(date) = r.carried {
++            if !parts
++                .iter()
++                .any(|p| p.acquired == date && p.disallowed > Decimal::ZERO)
++            {
++                return Err("unsupported carry date".to_string().into());
++            }
++            lot.acquisition_date = date;
++        }
++    }
++    recalculate_aggregates(position, false)
++}
+diff --git a/crates/portfolio-engine/src/scope.rs b/crates/portfolio-engine/src/scope.rs
+index 1e016c6..15ee6ee 100644
+--- a/crates/portfolio-engine/src/scope.rs
++++ b/crates/portfolio-engine/src/scope.rs
+@@ -173,6 +173,7 @@ mod tests {
+             source_group_id: Some(group.into()),
+             external_transfer: None,
+             broker_lot_allocation: None,
++            broker_tax_lot: None,
+             source_system: None,
+             is_user_modified: false,
+             updated_at: at,
+diff --git a/crates/portfolio-engine/tests/cost_basis_methods.rs b/crates/portfolio-engine/tests/cost_basis_methods.rs
+index 6a6f4d2..fe06a99 100644
+--- a/crates/portfolio-engine/tests/cost_basis_methods.rs
++++ b/crates/portfolio-engine/tests/cost_basis_methods.rs
+@@ -381,3 +381,42 @@ fn invalid_lot_instructions_reject_instead_of_falling_back() {
+         assert_eq!(position(&replay, "a", "fund").quantity, d("235"));
+     }
+ }
++
++#[test]
++fn deferred_loss_moves_to_replacement_once_and_invalid_sale_rejects() {
++    let scenario: Scenario = serde_yaml::from_str(r#"
++id: WASH-1
++policy: { base_currency: USD, timezone: UTC, as_of: 2026-12-18 }
++accounts:
++  - { id: a, currency: USD, cost_basis_method: FIFO }
++assets:
++  - { id: fund, quote_ccy: USD }
++activities:
++  - { id: one, account: a, type: BUY, asset: fund, date: "2026-02-01T12:00:00Z", quantity: "10", unit_price: "120" }
++  - { id: two, account: a, type: BUY, asset: fund, date: "2026-11-18T12:00:00Z", quantity: "10", unit_price: "95" }
++  - { id: sell, account: a, type: SELL, asset: fund, date: "2026-12-01T12:00:00Z", quantity: "10", unit_price: "100", amount: "1000" }
++"#).unwrap();
++    for (loss, basis) in [("200", "1150"), ("201", "2150")] {
++        let mut raw = scenario.raw_facts();
++        raw.activities[2].broker_tax_lot = Some(BrokerTaxLot::Sale {
++            parts: vec![TaxPart {
++                acquired: "2026-02-01".parse().unwrap(),
++                quantity: d("10"),
++                proceeds: d("1000"),
++                basis: d("1200"),
++                disallowed: d(loss),
++            }],
++            replacement: Some(Replacement {
++                opening: "two".into(),
++                original: d("950"),
++                quantity: d("10"),
++                carried: None,
++            }),
++        });
++        let run = Pipeline::run(raw.clone()).unwrap();
++        assert_eq!(position(&run, "a", "fund").total_cost_basis, d(basis));
++        assert_eq!(run.bundle.disposals.len(), usize::from(loss == "200"));
++        assert!(run.bundle.disposals.iter().all(|d| d.realized_pnl.is_zero()));
++        assert_eq!(run.bundle.disposals, Pipeline::run(raw).unwrap().bundle.disposals);
++    }
++}
+diff --git a/crates/portfolio-engine/tests/impact.rs b/crates/portfolio-engine/tests/impact.rs
+index 9fc59f2..31ccdeb 100644
+--- a/crates/portfolio-engine/tests/impact.rs
++++ b/crates/portfolio-engine/tests/impact.rs
+@@ -329,6 +329,7 @@ fn mutations(raw: &RawFacts, activities: Option<usize>) -> Vec<Mutation> {
+                 source_group_id: None,
+                 external_transfer: None,
+                 broker_lot_allocation: None,
++                broker_tax_lot: None,
+                 source_system: None,
+                 is_user_modified: false,
+                 updated_at: instant,
+diff --git a/crates/portfolio-engine/tests/same_instant_ordering.rs b/crates/portfolio-engine/tests/same_instant_ordering.rs
+index 6eb7c83..bd9c08e 100644
+--- a/crates/portfolio-engine/tests/same_instant_ordering.rs
++++ b/crates/portfolio-engine/tests/same_instant_ordering.rs
+@@ -44,6 +44,7 @@ fn equity_trade(
+         source_group_id: None,
+         external_transfer: None,
+         broker_lot_allocation: None,
++        broker_tax_lot: None,
+         source_system: Some("SNAPTRADE".into()),
+         is_user_modified: false,
+         created_at: ts(created_at),
+@@ -310,6 +311,7 @@ fn same_instant_bidirectional_security_transfers_preserve_basis_and_leave_empty_
+                 source_group_id: group.map(str::to_string),
+                 external_transfer: Some(false),
+                 broker_lot_allocation: None,
++                broker_tax_lot: None,
+                 source_system: None,
+                 is_user_modified: false,
+                 created_at: ts(timestamp),
+@@ -583,6 +585,7 @@ fn same_instant_reciprocal_same_security_transfers_preserve_basis_and_leave_empt
+             source_group_id: group.map(str::to_string),
+             external_transfer: Some(false),
+             broker_lot_allocation: None,
++            broker_tax_lot: None,
+             source_system: None,
+             is_user_modified: false,
+             created_at: ts(timestamp),
+diff --git a/crates/portfolio-engine/tests/support/mod.rs b/crates/portfolio-engine/tests/support/mod.rs
+index 10a1265..f00a152 100644
+--- a/crates/portfolio-engine/tests/support/mod.rs
++++ b/crates/portfolio-engine/tests/support/mod.rs
+@@ -317,6 +317,7 @@ impl Scenario {
+                         fx_rate: a.fx_rate.map(|d| d.0),
+                         source_group_id: a.source_group_id.clone(),
+                         broker_lot_allocation: None,
++                        broker_tax_lot: None,
+                         external_transfer: a
+                             .metadata
+                             .as_ref()

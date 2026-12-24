@@ -1,0 +1,459 @@
+diff --git a/crates/core/src/portfolio/coordinator/facts.rs b/crates/core/src/portfolio/coordinator/facts.rs
+index 074ee6e..8328b3f 100644
+--- a/crates/core/src/portfolio/coordinator/facts.rs
++++ b/crates/core/src/portfolio/coordinator/facts.rs
+@@ -287,6 +287,68 @@ pub(crate) fn raw_asset(a: &crate::assets::Asset) -> RawAsset {
+     }
+ }
+ 
++/// Only an explicit versioned object can override the configured method.
++/// A malformed instruction stays present as an empty plan: the projector
++/// rejects the sale instead of silently applying the account default.
++fn broker_lot_allocation(metadata: Option<&serde_json::Value>) -> Option<Vec<(String, Decimal)>> {
++    let plan = metadata?.get("brokerLotAllocation")?;
++    // Activity updates merge top-level keys. Provide an explicit reversible
++    // operation without deleting unrelated metadata or mutating the account.
++    if plan == &serde_json::json!({"version":1,"useAccountDefault":true}) {
++        return None;
++    }
++    let parse = || -> Option<Vec<(String, Decimal)>> {
++        if plan.get("version")?.as_u64()? != 1 || plan.get("useAccountDefault").is_some() {
++            return None;
++        }
++        plan.get("allocations")?
++            .as_array()?
++            .iter()
++            .map(|part| {
++                let opening = part.get("openingActivityId")?.as_str()?;
++                if opening.trim().is_empty() || opening != opening.trim() {
++                    return None;
++                }
++                let units = Decimal::from_str_exact(part.get("quantity")?.as_str()?).ok()?;
++                (units > Decimal::ZERO).then(|| (opening.to_string(), units))
++            })
++            .collect()
++    };
++    Some(parse().unwrap_or_default())
++}
++
++#[cfg(test)]
++mod broker_allocation_tests {
++    use super::broker_lot_allocation;
++    use rust_decimal::Decimal;
++    use serde_json::json;
++
++    #[test]
++    fn only_explicit_valid_plans_can_override() {
++        assert_eq!(broker_lot_allocation(None), None);
++        let reset = json!({"brokerLotAllocation":{"version":1,"useAccountDefault":true}});
++        assert_eq!(broker_lot_allocation(Some(&reset)), None);
++        assert_eq!(broker_lot_allocation(Some(&json!({"other": 1}))), None);
++        for value in [
++            json!(null),
++            json!({"version":2}),
++            json!({"version":1,
++            "allocations":[{"openingActivityId":"a","quantity":"0"}]}),
++        ] {
++            assert_eq!(
++                broker_lot_allocation(Some(&json!({"brokerLotAllocation":value}))),
++                Some(vec![])
++            );
++        }
++        let m = json!({"brokerLotAllocation":{"version":1,"allocations":[
++            {"openingActivityId":"a","quantity":"12.345"}]}});
++        assert_eq!(
++            broker_lot_allocation(Some(&m)),
++            Some(vec![("a".to_owned(), Decimal::new(12345, 3))])
++        );
++    }
++}
++
+ pub(crate) fn raw_activity(a: &Activity) -> RawActivity {
+     RawActivity {
+         id: a.id.clone(),
+@@ -307,6 +369,7 @@ pub(crate) fn raw_activity(a: &Activity) -> RawActivity {
+         fx_rate: a.fx_rate,
+         source_group_id: a.source_group_id.clone(),
+         external_transfer: a.explicit_external_transfer(),
++        broker_lot_allocation: broker_lot_allocation(a.metadata.as_ref()),
+         source_system: a.source_system.clone(),
+         is_user_modified: a.is_user_modified,
+         updated_at: a.updated_at,
+diff --git a/crates/core/src/portfolio/coordinator/persist.rs b/crates/core/src/portfolio/coordinator/persist.rs
+index b158391..814f8ac 100644
+--- a/crates/core/src/portfolio/coordinator/persist.rs
++++ b/crates/core/src/portfolio/coordinator/persist.rs
+@@ -323,6 +323,13 @@ pub fn disposal_rows(
+ ) -> Vec<LotDisposal> {
+     let base = resolved.facts.policy().base_currency.as_str().to_string();
+     let now = stamp();
++    let explicit: std::collections::HashSet<&str> = resolved
++        .facts
++        .activities()
++        .iter()
++        .filter(|a| a.account.as_str() == account_id && a.broker_lot_allocation.is_some())
++        .map(|a| a.id.as_str())
++        .collect();
+     let mut rows: Vec<&engine::model::LotDisposal> = disposals
+         .iter()
+         .copied()
+@@ -356,7 +363,11 @@ pub fn disposal_rows(
+             currency: d.currency.as_str().to_string(),
+             base_currency: base.clone(),
+             fx_rate_to_base: d.fx_rate_to_base.to_string(),
+-            cost_basis_method: cost_basis_method(resolved, account_id),
++            cost_basis_method: if explicit.contains(d.event.as_str()) {
++                "SPECIFIC_ID".to_string()
++            } else {
++                cost_basis_method(resolved, account_id)
++            },
+             created_at: now.clone(),
+         })
+         .collect()
+diff --git a/crates/portfolio-engine/benches/scale.rs b/crates/portfolio-engine/benches/scale.rs
+index 7819817..656e5fe 100644
+--- a/crates/portfolio-engine/benches/scale.rs
++++ b/crates/portfolio-engine/benches/scale.rs
+@@ -72,6 +72,7 @@ fn generated_facts() -> RawFacts {
+             fx_rate: None,
+             source_group_id: None,
+             external_transfer: None,
++            broker_lot_allocation: None,
+             source_system: Some("CSV".to_string()),
+             is_user_modified: false,
+             updated_at: Utc.from_utc_datetime(&start.and_hms_opt(9, 0, 0).unwrap()),
+@@ -106,6 +107,7 @@ fn generated_facts() -> RawFacts {
+             fx_rate: None,
+             source_group_id: None,
+             external_transfer: None,
++            broker_lot_allocation: None,
+             source_system: Some("CSV".to_string()),
+             is_user_modified: false,
+             updated_at: timestamp,
+diff --git a/crates/portfolio-engine/src/compile.rs b/crates/portfolio-engine/src/compile.rs
+index 7452dfd..ec353ba 100644
+--- a/crates/portfolio-engine/src/compile.rs
++++ b/crates/portfolio-engine/src/compile.rs
+@@ -89,6 +89,7 @@ pub fn compile(facts: &CanonicalFacts) -> CompiledLedger {
+ fn conversion_event(out_leg: &Activity, in_leg: &Activity, first: &Activity) -> EconomicEvent {
+     let asset = |leg: &Activity| leg.asset.clone().unwrap_or_else(|| AssetId::new(""));
+     EconomicEvent {
++        broker_lot_allocation: None,
+         id: EventId::new(out_leg.id.as_str()),
+         source: out_leg.id.clone(),
+         kind: ActivityKind::Adjustment,
+@@ -118,6 +119,7 @@ fn conversion_event(out_leg: &Activity, in_leg: &Activity, first: &Activity) ->
+ /// an `InvalidConversion` diagnostic the projection rejects it with.
+ fn invalid_conversion_event(activity: &Activity, reason: &str) -> EconomicEvent {
+     EconomicEvent {
++        broker_lot_allocation: None,
+         id: EventId::new(activity.id.as_str()),
+         source: activity.id.clone(),
+         kind: activity.kind,
+@@ -226,6 +228,7 @@ fn compile_leg(leg: &Leg, account: &AccountFacts, facts: &CanonicalFacts) -> Eco
+     let attribution = attribution_for(activity, account, &action, cash.as_ref());
+ 
+     EconomicEvent {
++        broker_lot_allocation: activity.broker_lot_allocation.clone(),
+         id: leg.event_id.clone(),
+         source: activity.id.clone(),
+         kind: activity.kind,
+@@ -693,6 +696,7 @@ mod tests {
+             fx_rate: None,
+             source_group_id: None,
+             external_transfer: None,
++            broker_lot_allocation: None,
+             source_system: None,
+             is_user_modified: false,
+             created_at: Utc.with_ymd_and_hms(2025, 1, 1, 0, 0, 0).unwrap(),
+diff --git a/crates/portfolio-engine/src/model/canonical.rs b/crates/portfolio-engine/src/model/canonical.rs
+index a7f337f..0f511eb 100644
+--- a/crates/portfolio-engine/src/model/canonical.rs
++++ b/crates/portfolio-engine/src/model/canonical.rs
+@@ -252,6 +252,8 @@ pub struct Activity {
+     pub source_group_id: Option<String>,
+     /// `metadata.flow.is_external` when present.
+     pub external_transfer: Option<bool>,
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub broker_lot_allocation: Option<Vec<(String, Decimal)>>,
+     /// Transfer of a non-cash asset (cash placeholders count as cash).
+     pub is_security_transfer: bool,
+     /// Provenance used to rank competing split rows (`resolve_surfaces`).
+diff --git a/crates/portfolio-engine/src/model/event.rs b/crates/portfolio-engine/src/model/event.rs
+index b29c527..0f1d339 100644
+--- a/crates/portfolio-engine/src/model/event.rs
++++ b/crates/portfolio-engine/src/model/event.rs
+@@ -19,6 +19,8 @@ pub struct EconomicEvent {
+     /// Synthetic legs keep traceable ids (`{activity}:dividend`, `{activity}:buy`).
+     pub id: EventId,
+     pub source: ActivityId,
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub broker_lot_allocation: Option<Vec<(String, Decimal)>>,
+     /// Effective kind of the leg (a composite's legs have their own kinds).
+     pub kind: ActivityKind,
+     pub account: AccountId,
+diff --git a/crates/portfolio-engine/src/model/facts.rs b/crates/portfolio-engine/src/model/facts.rs
+index ba9a1a4..f664416 100644
+--- a/crates/portfolio-engine/src/model/facts.rs
++++ b/crates/portfolio-engine/src/model/facts.rs
+@@ -85,6 +85,8 @@ pub struct RawActivity {
+     pub source_group_id: Option<String>,
+     /// `metadata.flow.is_external` when present.
+     pub external_transfer: Option<bool>,
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub broker_lot_allocation: Option<Vec<(String, Decimal)>>,
+     pub source_system: Option<String>,
+     pub is_user_modified: bool,
+     pub updated_at: DateTime<Utc>,
+diff --git a/crates/portfolio-engine/src/normalize.rs b/crates/portfolio-engine/src/normalize.rs
+index 30f59cb..df9ddf7 100644
+--- a/crates/portfolio-engine/src/normalize.rs
++++ b/crates/portfolio-engine/src/normalize.rs
+@@ -648,6 +648,7 @@ fn canonical_activity(
+             .map(|g| g.trim().to_string())
+             .filter(|g| !g.is_empty()),
+         external_transfer: raw.external_transfer,
++        broker_lot_allocation: raw.broker_lot_allocation.clone(),
+         is_security_transfer,
+         source_system: raw
+             .source_system
+@@ -1126,6 +1127,7 @@ mod tests {
+             fx_rate: None,
+             source_group_id: None,
+             external_transfer: None,
++            broker_lot_allocation: None,
+             source_system: None,
+             is_user_modified: false,
+             created_at: Utc.with_ymd_and_hms(2025, 1, 1, 0, 0, 0).unwrap(),
+diff --git a/crates/portfolio-engine/src/project.rs b/crates/portfolio-engine/src/project.rs
+index 6f83cb7..ab2080b 100644
+--- a/crates/portfolio-engine/src/project.rs
++++ b/crates/portfolio-engine/src/project.rs
+@@ -1023,7 +1023,13 @@ impl Projector<'_> {
+         if method == CostBasisMethod::Wac {
+             self.pool_lots(account, account_currency, event, position, negative)?;
+         }
+-        relieve(position, requested, negative, method)
++        relieve(
++            position,
++            requested,
++            negative,
++            method,
++            event.broker_lot_allocation.as_deref(),
++        )
+     }
+ 
+     /// A WAC position's lots on one side are one pool (rules R7.2). Before a
+@@ -1334,6 +1340,9 @@ impl Projector<'_> {
+         effects: &mut SideEffects,
+         run: &mut RunLog,
+     ) -> Result<(), ActivityRejection> {
++        if event.broker_lot_allocation.is_some() && event.kind != ActivityKind::Sell {
++            return Err("explicit lot selection requires SELL".to_string().into());
++        }
+         // A conversion row that does not form a pair changes nothing (rules
+         // R7.5).
+         if let Some(invalid) = event
+@@ -1748,6 +1757,18 @@ impl Projector<'_> {
+         run: &mut RunLog,
+     ) -> Result<(), ActivityRejection> {
+         let info = self.asset_facts(asset, &event.currency);
++        if event.broker_lot_allocation.is_some() {
++            let available = state
++                .positions
++                .get(asset)
++                .map(positive_effective)
++                .unwrap_or_default();
++            if available < quantity || self.method(&state.account) == CostBasisMethod::Wac {
++                return Err("explicit lot sale exceeds inventory or uses pooled cost"
++                    .to_string()
++                    .into());
++            }
++        }
+         let close_only = intent == Some(Intent::Close);
+         let open_short = intent == Some(Intent::Open);
+         if info.allows_negative_lots && close_only {
+@@ -4171,6 +4192,7 @@ fn relieve(
+     requested: Decimal,
+     negative: bool,
+     method: CostBasisMethod,
++    allocation: Option<&[(String, Decimal)]>,
+ ) -> Result<Reduction, ActivityRejection> {
+     if !requested.is_sign_positive() || requested.is_zero() {
+         return Err("quantity to reduce must be positive".to_string().into());
+@@ -4198,7 +4220,38 @@ fn relieve(
+     }
+     sort_lots(position);
+     let to_reduce = requested.min(available);
+-    let taken = units_taken(&position.lots, side_ok, to_reduce, method)?;
++    let taken = if let Some(parts) = allocation {
++        if negative || method == CostBasisMethod::Wac || to_reduce != requested {
++            return Err("unsupported explicit lot sale".to_string().into());
++        }
++        let mut result = vec![Decimal::ZERO; position.lots.len()];
++        let mut left = requested;
++        for (opening, qty) in parts {
++            let mut matches = position.lots.iter().enumerate().filter(|(_, lot)| {
++                lot.source_event.as_ref().map(|id| id.as_str()) == Some(opening.as_str())
++            });
++            let Some((index, lot)) = matches.next() else {
++                return Err(format!("missing acquisition {opening}").into());
++            };
++            if matches.next().is_some()
++                || !result[index].is_zero()
++                || *qty <= Decimal::ZERO
++                || *qty > left
++                || *qty > lot.effective_quantity()
++                || lot.id != *opening
++            {
++                return Err(format!("ambiguous or invalid allocation for {opening}").into());
++            }
++            result[index] = *qty;
++            left -= *qty;
++        }
++        if !left.is_zero() {
++            return Err("explicit quantities do not cover sale".to_string().into());
++        }
++        result
++    } else {
++        units_taken(&position.lots, side_ok, to_reduce, method)?
++    };
+     // A lot left with less than the dust closes. Under WAC every lot keeps a
+     // share, so dust is the side's: its lots close only when what the side
+     // keeps is dust.
+diff --git a/crates/portfolio-engine/src/scope.rs b/crates/portfolio-engine/src/scope.rs
+index 69fac48..1e016c6 100644
+--- a/crates/portfolio-engine/src/scope.rs
++++ b/crates/portfolio-engine/src/scope.rs
+@@ -172,6 +172,7 @@ mod tests {
+             fx_rate: None,
+             source_group_id: Some(group.into()),
+             external_transfer: None,
++            broker_lot_allocation: None,
+             source_system: None,
+             is_user_modified: false,
+             updated_at: at,
+diff --git a/crates/portfolio-engine/tests/cost_basis_methods.rs b/crates/portfolio-engine/tests/cost_basis_methods.rs
+index 8203352..6a6f4d2 100644
+--- a/crates/portfolio-engine/tests/cost_basis_methods.rs
++++ b/crates/portfolio-engine/tests/cost_basis_methods.rs
+@@ -317,3 +317,67 @@ quotes:
+         }
+     }
+ }
++
++fn explicit_fixture() -> RawFacts {
++    let scenario: Scenario = serde_yaml::from_str(r#"
++id: ALLOC-1
++policy: { base_currency: USD, timezone: UTC, as_of: 2026-12-18 }
++accounts:
++  - { id: a, currency: USD, cost_basis_method: FIFO }
++assets:
++  - { id: fund, quote_ccy: USD }
++activities:
++  - { id: one, account: a, type: BUY, asset: fund, date: "2022-02-01T12:00:00Z", quantity: "100", unit_price: "120" }
++  - { id: two, account: a, type: BUY, asset: fund, date: "2024-02-01T12:00:00Z", quantity: "75", unit_price: "180" }
++  - { id: three, account: a, type: BUY, asset: fund, date: "2026-02-01T12:00:00Z", quantity: "60", unit_price: "230" }
++  - { id: sell, account: a, type: SELL, asset: fund, date: "2026-12-01T12:00:00Z", quantity: "100", unit_price: "250" }
++"#).unwrap();
++    scenario.raw_facts()
++}
++
++#[test]
++fn explicit_lots_override_fifo_and_rebuild_deterministically() {
++    let mut raw = explicit_fixture();
++    let baseline = Pipeline::run(raw.clone()).unwrap();
++    assert_eq!(
++        relieved(&baseline, "sell"),
++        vec![lot("one", "100", "12000")]
++    );
++    raw.activities[3].broker_lot_allocation =
++        Some(vec![("three".into(), d("60")), ("two".into(), d("40"))]);
++    let replay = Pipeline::run(raw.clone()).unwrap();
++    assert_eq!(
++        relieved(&replay, "sell"),
++        vec![lot("two", "40", "7200"), lot("three", "60", "13800")]
++    );
++    assert_eq!(
++        replay.bundle.disposals,
++        Pipeline::run(raw).unwrap().bundle.disposals
++    );
++    assert_eq!(position(&replay, "a", "fund").total_cost_basis, d("18300"));
++}
++
++#[test]
++fn invalid_lot_instructions_reject_instead_of_falling_back() {
++    for parts in [
++        vec![],
++        vec![("one", "99")],
++        vec![("one", "101")],
++        vec![("missing", "100")],
++        vec![("three", "100")],
++        vec![("one", "50"), ("one", "50")],
++        vec![("one", "100"), ("two", "0")],
++    ] {
++        let mut raw = explicit_fixture();
++        raw.activities[3].broker_lot_allocation = Some(
++            parts
++                .into_iter()
++                .map(|(id, q)| (id.to_string(), d(q)))
++                .collect(),
++        );
++        let replay = Pipeline::run(raw).unwrap();
++        assert!(!replay.bundle.rejected_activities().is_empty());
++        assert!(replay.bundle.disposals.is_empty());
++        assert_eq!(position(&replay, "a", "fund").quantity, d("235"));
++    }
++}
+diff --git a/crates/portfolio-engine/tests/impact.rs b/crates/portfolio-engine/tests/impact.rs
+index 717bf90..9fc59f2 100644
+--- a/crates/portfolio-engine/tests/impact.rs
++++ b/crates/portfolio-engine/tests/impact.rs
+@@ -328,6 +328,7 @@ fn mutations(raw: &RawFacts, activities: Option<usize>) -> Vec<Mutation> {
+                 fx_rate: None,
+                 source_group_id: None,
+                 external_transfer: None,
++                broker_lot_allocation: None,
+                 source_system: None,
+                 is_user_modified: false,
+                 updated_at: instant,
+diff --git a/crates/portfolio-engine/tests/same_instant_ordering.rs b/crates/portfolio-engine/tests/same_instant_ordering.rs
+index 155baf9..6eb7c83 100644
+--- a/crates/portfolio-engine/tests/same_instant_ordering.rs
++++ b/crates/portfolio-engine/tests/same_instant_ordering.rs
+@@ -43,6 +43,7 @@ fn equity_trade(
+         fx_rate: None,
+         source_group_id: None,
+         external_transfer: None,
++        broker_lot_allocation: None,
+         source_system: Some("SNAPTRADE".into()),
+         is_user_modified: false,
+         created_at: ts(created_at),
+@@ -308,6 +309,7 @@ fn same_instant_bidirectional_security_transfers_preserve_basis_and_leave_empty_
+                 fx_rate: None,
+                 source_group_id: group.map(str::to_string),
+                 external_transfer: Some(false),
++                broker_lot_allocation: None,
+                 source_system: None,
+                 is_user_modified: false,
+                 created_at: ts(timestamp),
+@@ -580,6 +582,7 @@ fn same_instant_reciprocal_same_security_transfers_preserve_basis_and_leave_empt
+             fx_rate: None,
+             source_group_id: group.map(str::to_string),
+             external_transfer: Some(false),
++            broker_lot_allocation: None,
+             source_system: None,
+             is_user_modified: false,
+             created_at: ts(timestamp),
+diff --git a/crates/portfolio-engine/tests/support/mod.rs b/crates/portfolio-engine/tests/support/mod.rs
+index 342c52b..10a1265 100644
+--- a/crates/portfolio-engine/tests/support/mod.rs
++++ b/crates/portfolio-engine/tests/support/mod.rs
+@@ -316,6 +316,7 @@ impl Scenario {
+                             .unwrap_or_else(|| account_currency[a.account.as_str()].to_string()),
+                         fx_rate: a.fx_rate.map(|d| d.0),
+                         source_group_id: a.source_group_id.clone(),
++                        broker_lot_allocation: None,
+                         external_transfer: a
+                             .metadata
+                             .as_ref()

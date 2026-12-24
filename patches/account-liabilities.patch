@@ -1,0 +1,631 @@
+diff --git a/apps/frontend/src/pages/holdings/components/account-balances.tsx b/apps/frontend/src/pages/holdings/components/account-balances.tsx
+new file mode 100644
+index 0000000..d116575
+--- /dev/null
++++ b/apps/frontend/src/pages/holdings/components/account-balances.tsx
+@@ -0,0 +1,148 @@
++import { Card, Skeleton, useAmountFormatting, useDateFormatting } from "@wealthfolio/ui";
++import { Icons } from "@wealthfolio/ui/components/ui/icons";
++import { useTranslation } from "react-i18next";
++import { Link } from "react-router-dom";
++import { useBalancePrivacy } from "@/hooks/use-balance-privacy";
++import { AccountType } from "@/lib/constants";
++import type { Account } from "@/lib/types";
++import { isAssetAccount, isDebtAccount, type AccountBalance } from "./use-account-balances";
++
++// A missing link is not evidence that the property is paid off.
++function financing(property: Account) {
++  if (!property.meta) return;
++  try {
++    const meta: unknown = JSON.parse(property.meta);
++    if (meta && typeof meta === "object" && "propertyFinancing" in meta) {
++      const value = meta.propertyFinancing;
++      if (value && typeof value === "object") {
++        if ("mortgageAccountId" in value) {
++          return typeof value.mortgageAccountId === "string"
++            ? { mortgageAccountId: value.mortgageAccountId }
++            : undefined;
++        }
++        if ("paidOff" in value && value.paidOff === true) return { paidOff: true };
++      }
++    }
++  } catch {
++    // Older accounts may have non-JSON metadata.
++  }
++}
++
++function PropertyFinancing({ account, accounts }: { account: Account; accounts: Account[] }) {
++  const { t } = useTranslation();
++  const property = isAssetAccount(account.accountType);
++  const info = property ? financing(account) : undefined;
++  if (info?.paidOff)
++    return (
++      <span className="text-success text-sm">{t("holdings:liability_cards.status_paid_off")}</span>
++    );
++  const linked = property
++    ? accounts.find((a) => a.id === info?.mortgageAccountId && String(a.accountType) === "LOAN")
++    : accounts.find(
++        (a) => isAssetAccount(a.accountType) && financing(a)?.mortgageAccountId === account.id,
++      );
++  if (!linked) return null;
++  return (
++    <Link
++      className="text-primary relative w-fit max-w-full truncate text-sm hover:underline"
++      to={`/accounts/${encodeURIComponent(linked.id)}`}
++    >
++      {property
++        ? t("asset:altContent.liabilityType.mortgage")
++        : t("asset:altContent.kind.property")}{" "}
++      · {linked.name}
++    </Link>
++  );
++}
++
++export function AccountBalances({
++  rows,
++  accounts,
++}: {
++  rows: AccountBalance[];
++  accounts: Account[];
++}) {
++  const { t } = useTranslation();
++  const { isBalanceHidden } = useBalancePrivacy();
++  const amounts = useAmountFormatting();
++  const dates = useDateFormatting();
++  if (!rows.length) return null;
++  return (
++    <div className="mb-4 grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
++      {rows.map(({ account, balance, loading }) => {
++        const type: string = account.accountType;
++        const debt = isDebtAccount(type);
++        const Icon =
++          type === "LOAN"
++            ? Icons.HandCoinsDuotone
++            : type === AccountType.CREDIT_CARD
++              ? Icons.CreditCard
++              : Icons.House;
++        const label =
++          type === "LOAN"
++            ? t("asset:loanExport.loan")
++            : type === AccountType.CREDIT_CARD
++              ? t("asset:altContent.liabilityType.credit_card")
++              : t("asset:altContent.kind.property");
++        return (
++          <Card
++            key={account.id}
++            className="relative flex min-w-0 flex-col gap-3 p-4 transition-shadow hover:shadow-md"
++          >
++            <div className="flex items-center gap-3">
++              <div className="bg-muted/60 flex size-10 shrink-0 items-center justify-center rounded-lg">
++                <Icon size={22} />
++              </div>
++              <div className="min-w-0">
++                <h3 className="truncate font-semibold">
++                  <Link
++                    to={`/accounts/${encodeURIComponent(account.id)}`}
++                    className="after:absolute after:inset-0"
++                  >
++                    {account.name}
++                  </Link>
++                </h3>
++                <p className="text-muted-foreground text-xs">{label}</p>
++              </div>
++            </div>
++            {loading ? (
++              <Skeleton className="h-6 w-28" />
++            ) : !balance ? (
++              <span className="text-muted-foreground text-sm">
++                {t("asset:loanOverview.unavailable")}
++              </span>
++            ) : (
++              <div className="flex flex-wrap items-baseline justify-between gap-2">
++                <span className="font-semibold tabular-nums">
++                  {isBalanceHidden
++                    ? "••••"
++                    : amounts.formatAmount(
++                        debt ? Math.abs(balance.amount) : balance.amount,
++                        account.currency,
++                      )}
++                  <span className="text-muted-foreground ms-2 text-xs font-normal">
++                    {debt && !isBalanceHidden
++                      ? balance.amount > 0
++                        ? t("activity:type_credit")
++                        : t("holdings:liability_cards.owed_now")
++                      : t("account:balance")}
++                  </span>
++                </span>
++                <span className="text-muted-foreground text-xs">
++                  {dates.formatCalendarDate(balance.date, {
++                    month: "short",
++                    day: "numeric",
++                    year: "numeric",
++                  })}
++                </span>
++              </div>
++            )}
++            {type !== AccountType.CREDIT_CARD && (
++              <PropertyFinancing account={account} accounts={accounts} />
++            )}
++          </Card>
++        );
++      })}
++    </div>
++  );
++}
+diff --git a/apps/frontend/src/pages/holdings/components/liability-overview.tsx b/apps/frontend/src/pages/holdings/components/liability-overview.tsx
+index dc35b38..956df6f 100644
+--- a/apps/frontend/src/pages/holdings/components/liability-overview.tsx
++++ b/apps/frontend/src/pages/holdings/components/liability-overview.tsx
+@@ -27,9 +27,11 @@ import {
+   DropdownMenuTrigger,
+ } from "@wealthfolio/ui/components/ui/dropdown-menu";
+ import { Icons, type Icon } from "@wealthfolio/ui/components/ui/icons";
++import { AccountBalances } from "./account-balances";
++import type { AccountBalance } from "./use-account-balances";
+ import { ProgressBar } from "@/features/goals/components/goal-card";
+ import { useBalancePrivacy } from "@/hooks/use-balance-privacy";
+-import type { AlternativeAssetHolding } from "@/lib/types";
++import type { Account, AlternativeAssetHolding } from "@/lib/types";
+ import { useLoanToday } from "@/pages/asset/alternative-assets/hooks/use-loan-calculation";
+ import {
+   liabilityCardModel,
+@@ -55,6 +57,9 @@ const STATUS_STYLES: Record<LiabilityStatus, string> = {
+ };
+ 
+ interface LiabilityOverviewProps {
++  activeAccounts: Account[];
++  accounts: AccountBalance[];
++  accountError?: boolean;
+   holdings: AlternativeAssetHolding[];
+   isLoading: boolean;
+   onEdit: (holding: AlternativeAssetHolding) => void;
+@@ -65,6 +70,9 @@ interface LiabilityOverviewProps {
+ 
+ /** Liabilities as cards in the style of the goals dashboard, largest balance first. */
+ export function LiabilityOverview({
++  activeAccounts,
++  accounts,
++  accountError,
+   holdings,
+   isLoading,
+   onEdit,
+@@ -95,7 +103,8 @@ export function LiabilityOverview({
+ 
+   return (
+     <>
+-      <LiabilitySummaryStats cards={cards} />
++      {!accountError && <LiabilitySummaryStats cards={cards} accounts={accounts} />}
++      {accounts.length > 0 && <AccountBalances rows={accounts} accounts={activeAccounts} />}
+       <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
+         {cards.map(({ holding, model }) => (
+           <LiabilityCard
+@@ -151,26 +160,41 @@ function StatBlock({ label, value }: { label: string; value: string }) {
+ /** Totals only when every liability shares a currency; they cannot be added up otherwise. */
+ function LiabilitySummaryStats({
+   cards,
++  accounts,
+ }: {
++  accounts: AccountBalance[];
+   cards: { holding: AlternativeAssetHolding; model: LiabilityCardModel }[];
+ }) {
+   const { t } = useTranslation();
+   const amounts = useAmountFormatting();
+   const numbers = useNumberFormatting();
+   const { isBalanceHidden } = useBalancePrivacy();
+-  const currency = cards[0]?.holding.currency;
++  const currency = cards[0]?.holding.currency ?? accounts[0]?.account.currency;
+   if (
+     !currency ||
++    accounts.some(({ account, balance }) => account.currency !== currency || !balance) ||
+     cards.some(({ holding, model }) => holding.currency !== currency || !model.balanceAvailable)
+   )
+     return null;
+   const summary = liabilitySummary(cards.map(({ model }) => model));
++  const accountDebt = accounts.reduce(
++    (sum, { balance }) => sum + Math.max(0, -(balance?.amount ?? 0)),
++    0,
++  );
+   const money = (value: number) =>
+     isBalanceHidden ? "••••" : amounts.formatCompactAmount(value, currency);
+   return (
+     <div className="mb-6 flex flex-wrap items-baseline gap-x-8 gap-y-2">
+-      <StatBlock label={t("holdings:liability_cards.owed")} value={money(summary.owed)} />
+-      <StatBlock label={t("holdings:liability_cards.paid_down")} value={money(summary.paidDown)} />
++      <StatBlock
++        label={t("holdings:liability_cards.owed")}
++        value={money(summary.owed + accountDebt)}
++      />
++      {cards.length > 0 && (
++        <StatBlock
++          label={t("holdings:liability_cards.paid_down")}
++          value={money(summary.paidDown)}
++        />
++      )}
+       {summary.overall != null && (
+         <StatBlock
+           label={t("holdings:liability_cards.overall")}
+diff --git a/apps/frontend/src/pages/holdings/components/use-account-balances.ts b/apps/frontend/src/pages/holdings/components/use-account-balances.ts
+new file mode 100644
+index 0000000..aee11f9
+--- /dev/null
++++ b/apps/frontend/src/pages/holdings/components/use-account-balances.ts
+@@ -0,0 +1,56 @@
++import { useQueries } from "@tanstack/react-query";
++import { getSnapshots } from "@/adapters";
++import { AccountType } from "@/lib/constants";
++import { QueryKeys } from "@/lib/query-keys";
++import type { Account, SnapshotInfo } from "@/lib/types";
++import { useLoanToday } from "@/pages/asset/alternative-assets/hooks/use-loan-calculation";
++
++// The importer also stores LOAN and REAL_ESTATE, outside the account editor's types.
++export function isDebtAccount(type: string) {
++  return type === AccountType.CREDIT_CARD || type === "LOAN";
++}
++
++export function isAssetAccount(type: string) {
++  return type === "REAL_ESTATE";
++}
++
++function latestBalance(rows: SnapshotInfo[], today: string) {
++  let latest: SnapshotInfo | undefined;
++  for (const row of rows) {
++    if (
++      row.isDateValid &&
++      row.snapshotDate <= today &&
++      (!latest || row.snapshotDate > latest.snapshotDate)
++    ) {
++      latest = row;
++    }
++  }
++  const raw = latest?.cashTotalAccountCurrency?.trim();
++  if (!latest || !raw || !Number.isFinite(Number(raw))) return null;
++  return { amount: Number(raw), date: latest.snapshotDate };
++}
++
++export interface AccountBalance {
++  account: Account;
++  balance: ReturnType<typeof latestBalance>;
++  loading: boolean;
++}
++
++// Holdings valuations exclude debt accounts. Reuse the account history cache and
++// its signed account-currency balances only when the corresponding tab is open.
++export function useAccountBalances(accounts: Account[], enabled: boolean): AccountBalance[] {
++  const today = useLoanToday();
++  const queries = useQueries({
++    queries: accounts.map(({ id }) => ({
++      queryKey: QueryKeys.snapshots(id),
++      queryFn: () => getSnapshots(id),
++      enabled,
++      select: (rows: SnapshotInfo[]) => latestBalance(rows, today),
++    })),
++  });
++  return accounts.map((account, i) => ({
++    account,
++    balance: queries[i].isError ? null : (queries[i].data ?? null),
++    loading: queries[i].isPending,
++  }));
++}
+diff --git a/apps/frontend/src/pages/holdings/holdings-page.test.tsx b/apps/frontend/src/pages/holdings/holdings-page.test.tsx
+index 4d3c252..7145db5 100644
+--- a/apps/frontend/src/pages/holdings/holdings-page.test.tsx
++++ b/apps/frontend/src/pages/holdings/holdings-page.test.tsx
+@@ -1,6 +1,7 @@
+ import { useAccountScopeStore } from "@/lib/account-scope-store";
+ import type { AccountScope, AlternativeAssetHolding } from "@/lib/types";
+-import { render, screen, within } from "@testing-library/react";
++import { render, screen, within } from "@/test/render";
++import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+ import userEvent from "@testing-library/user-event";
+ import { MemoryRouter } from "react-router-dom";
+ import { beforeEach, describe, expect, it, vi } from "vitest";
+@@ -8,10 +9,14 @@ import { HoldingsPage } from "./holdings-page";
+ 
+ const mocks = vi.hoisted(() => ({
+   useAccounts: vi.fn(),
++  getSnapshots: vi.fn(),
++  privacy: { isBalanceHidden: false },
+   useHoldingsWithClosedProbe: vi.fn(),
+   alternativeHoldings: [] as AlternativeAssetHolding[],
+ }));
+ 
++vi.mock("@/adapters", () => ({ getSnapshots: mocks.getSnapshots }));
++vi.mock("@/hooks/use-balance-privacy", () => ({ useBalancePrivacy: () => mocks.privacy }));
+ vi.mock("@/hooks/use-accounts", () => ({ useAccounts: mocks.useAccounts }));
+ vi.mock("@/hooks/use-holdings", () => ({
+   useHoldingsWithClosedProbe: mocks.useHoldingsWithClosedProbe,
+@@ -112,11 +117,14 @@ const manualAccount = {
+ 
+ const initialState = useAccountScopeStore.getState();
+ 
+-function renderPage() {
++function renderPage(path = "/holdings") {
++  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+   return render(
+-    <MemoryRouter>
+-      <HoldingsPage />
+-    </MemoryRouter>,
++    <QueryClientProvider client={client}>
++      <MemoryRouter initialEntries={[path]}>
++        <HoldingsPage />
++      </MemoryRouter>
++    </QueryClientProvider>,
+   );
+ }
+ 
+@@ -194,3 +202,141 @@ describe("HoldingsPage asset editing", () => {
+     expect(screen.getByTestId("asset-details-sheet")).toHaveTextContent("Kept in the bank vault");
+   });
+ });
++
++describe("Holdings account balances", () => {
++  const account = (id: string, accountType: string) => ({
++    ...manualAccount,
++    id,
++    name: id,
++    accountType,
++  });
++  const snapshot = (amount: string, snapshotDate = "2020-01-01") => ({
++    snapshotDate,
++    isDateValid: true,
++    cashTotalAccountCurrency: amount,
++  });
++  beforeEach(() => {
++    useAccountScopeStore.setState(initialState, true);
++    mocks.alternativeHoldings = [];
++    mocks.privacy.isBalanceHidden = false;
++    mocks.useHoldingsWithClosedProbe.mockReturnValue({
++      holdings: [],
++      isLoading: false,
++      isComplete: true,
++      hasHiddenClosedPositions: false,
++    });
++    mocks.useAccounts.mockImplementation((options?: { accountPurpose?: string }) => ({
++      accounts: options?.accountPurpose
++        ? [manualAccount]
++        : [
++            manualAccount,
++            {
++              ...account("House", "REAL_ESTATE"),
++              meta: JSON.stringify({ propertyFinancing: { mortgageAccountId: "Home/loan" } }),
++            },
++            {
++              ...account("Cabin", "REAL_ESTATE"),
++              meta: JSON.stringify({ propertyFinancing: { paidOff: true } }),
++            },
++            account("Land", "REAL_ESTATE"),
++            account("Home/loan", "LOAN"),
++            account("Visa", "CREDIT_CARD"),
++            account("Refund", "CREDIT_CARD"),
++            account("Paid", "LOAN"),
++          ],
++      isLoading: false,
++    }));
++    mocks.getSnapshots
++      .mockReset()
++      .mockImplementation((id: string) =>
++        Promise.resolve([
++          snapshot("777", "2999-01-01"),
++          snapshot(
++            (
++              { House: "500", "Home/loan": "-200", Visa: "-50", Refund: "20" } as Record<
++                string,
++                string
++              >
++            )[id] ?? "0",
++          ),
++          snapshot("-800", "2019-01-01"),
++          { ...snapshot("900", "2021-01-01"), isDateValid: false },
++        ]),
++      );
++  });
++
++  it("shows loans and cards without manual holdings, counting only amounts owed", async () => {
++    renderPage("/holdings?tab=liabilities");
++    expect(await screen.findByRole("link", { name: "Home/loan" })).toHaveAttribute(
++      "href",
++      "/accounts/Home%2Floan",
++    );
++    expect(await screen.findByText(/\$250/)).toBeVisible();
++    expect(screen.getByText(/\$200/)).toBeVisible();
++    expect(screen.getByRole("link", { name: /Property.*House/ })).toHaveAttribute(
++      "href",
++      "/accounts/House",
++    );
++    expect(screen.getByText("Credit")).toBeVisible();
++    expect(screen.getByText("Paid")).toBeVisible();
++    expect(screen.getByRole("link", { name: "Visa" })).toHaveAttribute("href", "/accounts/Visa");
++    expect(screen.queryByText("No liabilities yet")).toBeNull();
++    expect(mocks.getSnapshots).toHaveBeenCalledTimes(4);
++  });
++
++  it("does not load account histories on Investments", () => {
++    renderPage();
++    expect(mocks.getSnapshots).not.toHaveBeenCalled();
++  });
++
++  it("keeps account and editable manual liabilities distinct", async () => {
++    mocks.alternativeHoldings = [
++      {
++        id: "loan",
++        kind: "liability",
++        name: "Other loan",
++        currency: "USD",
++        marketValue: "-100",
++        valuationDate: "2020-01-01",
++        symbol: "",
++      },
++    ];
++    renderPage("/holdings?tab=liabilities");
++    expect(await screen.findByText(/\$350/)).toBeVisible();
++    expect(screen.getByRole("link", { name: "Other loan" })).toHaveAttribute(
++      "href",
++      "/holdings/loan",
++    );
++    expect(screen.getAllByRole("button", { name: "Open actions" })).toHaveLength(1);
++  });
++
++  it("keeps failed balances unavailable and masks known amounts in RTL", async () => {
++    mocks.privacy.isBalanceHidden = true;
++    mocks.getSnapshots.mockRejectedValueOnce(new Error("offline"));
++    renderPage("/holdings?tab=liabilities&dir=rtl");
++    expect(await screen.findByText("Unavailable")).toBeVisible();
++    expect(await screen.findAllByText("••••")).toHaveLength(3);
++    expect(screen.queryByText(/\$/)).toBeNull();
++    expect(screen.queryByText("Owed")).toBeNull();
++  });
++
++  it("does not imply a zero value when an imported property has no valuation", async () => {
++    mocks.getSnapshots.mockResolvedValueOnce([]);
++    renderPage("/holdings?tab=assets");
++    expect(await screen.findByText("Unavailable")).toBeVisible();
++    expect(screen.getByRole("link", { name: /Mortgage.*Home\/loan/ })).toBeVisible();
++  });
++
++  it("shows real estate as an account on Assets", async () => {
++    renderPage("/holdings?tab=assets");
++    expect(await screen.findByText(/\$500/)).toBeVisible();
++    expect(screen.getByRole("link", { name: "House" })).toHaveAttribute("href", "/accounts/House");
++    expect(screen.queryByText("No assets yet")).toBeNull();
++    expect(screen.getByRole("link", { name: /Mortgage.*Home\/loan/ })).toHaveAttribute(
++      "href",
++      "/accounts/Home%2Floan",
++    );
++    expect(screen.getAllByText("Paid off")).toHaveLength(1);
++    expect(mocks.getSnapshots).toHaveBeenCalledTimes(3);
++  });
++});
+diff --git a/apps/frontend/src/pages/holdings/holdings-page.tsx b/apps/frontend/src/pages/holdings/holdings-page.tsx
+index cb95111..1ad61ab 100644
+--- a/apps/frontend/src/pages/holdings/holdings-page.tsx
++++ b/apps/frontend/src/pages/holdings/holdings-page.tsx
+@@ -39,6 +39,12 @@ import { useIsMobileViewport } from "@/hooks/use-platform";
+ import { HoldingsTable } from "./components/holdings-table";
+ import { HoldingsTableMobile } from "./components/holdings-table-mobile";
+ import { AlternativeHoldingsTable } from "./components/alternative-holdings-table";
++import { AccountBalances } from "./components/account-balances";
++import {
++  isAssetAccount,
++  isDebtAccount,
++  useAccountBalances,
++} from "./components/use-account-balances";
+ import { LiabilityOverview } from "./components/liability-overview";
+ import { AlternativeHoldingsListMobile } from "./components/alternative-holdings-list-mobile";
+ import { HoldingsEditMode } from "./components/holdings-edit-mode";
+@@ -93,6 +99,17 @@ export const HoldingsPage = () => {
+     accountPurpose: AccountPurpose.HOLDINGS,
+   });
+ 
++  // Personal assets and liabilities are household-wide, independent of the investment picker.
++  const { accounts: activeAccounts, isError: accountError } = useAccounts();
++  const properties = useAccountBalances(
++    activeAccounts.filter((a) => isAssetAccount(a.accountType)),
++    currentTab === "assets",
++  );
++  const debts = useAccountBalances(
++    activeAccounts.filter((a) => isDebtAccount(a.accountType)),
++    currentTab === "liabilities",
++  );
++
+   // Keep selectedAccount for edit/add functionality when a specific account is selected.
+   // Derived rather than stored so a scope picked on another page applies on mount.
+   const selectedAccount = useMemo(
+@@ -411,8 +428,10 @@ export const HoldingsPage = () => {
+   // Empty state checks
+   const hasNoInvestments =
+     isComplete && !isDataLoading && holdings.length === 0 && !hasHiddenClosedPositions;
+-  const hasNoAssets = !isDataLoading && assetsHoldings.length === 0;
+-  const hasNoLiabilities = !isDataLoading && liabilitiesHoldings.length === 0;
++  const hasNoAssets =
++    !isDataLoading && assetsHoldings.length === 0 && properties.length === 0 && !accountError;
++  const hasNoLiabilities =
++    !isDataLoading && liabilitiesHoldings.length === 0 && debts.length === 0 && !accountError;
+   const hasMobileInvestmentsToolbar =
+     isMobileViewport && currentTab === "investments" && !hasNoInvestments;
+ 
+@@ -587,6 +606,8 @@ export const HoldingsPage = () => {
+   // Personal Assets content
+   const assetsContent = (
+     <>
++      {accountError && <p role="alert">{t("dashboard:error_loading_accounts")}</p>}
++      {properties.length > 0 && <AccountBalances rows={properties} accounts={activeAccounts} />}
+       {hasNoAssets ? (
+         <div className="flex items-center justify-center py-16">
+           <Empty>
+@@ -606,31 +627,33 @@ export const HoldingsPage = () => {
+           </Empty>
+         </div>
+       ) : (
+-        <>
+-          {/* Desktop View */}
+-          <div className="hidden md:block">
+-            <AlternativeHoldingsTable
+-              holdings={assetsHoldings}
+-              isLoading={isDataLoading}
+-              emptyTitle={t("holdings:empty_no_assets")}
+-              emptyDescription={t("holdings:empty_add_first_asset_button")}
+-              onEdit={handleEditAsset}
+-              onUpdateValue={setUpdateValueAsset}
+-              onViewHistory={handleViewHistory}
+-              onDelete={handleDeleteAsset}
+-              onRowClick={handleRowClick}
+-              isDeleting={isDeleting}
+-            />
+-          </div>
+-          {/* Mobile View */}
+-          <div className="block md:hidden">
+-            <AlternativeHoldingsListMobile
+-              holdings={assetsHoldings}
+-              isLoading={isDataLoading}
+-              onRowClick={handleRowClick}
+-            />
+-          </div>
+-        </>
++        (assetsHoldings.length > 0 || isDataLoading) && (
++          <>
++            {/* Desktop View */}
++            <div className="hidden md:block">
++              <AlternativeHoldingsTable
++                holdings={assetsHoldings}
++                isLoading={isDataLoading}
++                emptyTitle={t("holdings:empty_no_assets")}
++                emptyDescription={t("holdings:empty_add_first_asset_button")}
++                onEdit={handleEditAsset}
++                onUpdateValue={setUpdateValueAsset}
++                onViewHistory={handleViewHistory}
++                onDelete={handleDeleteAsset}
++                onRowClick={handleRowClick}
++                isDeleting={isDeleting}
++              />
++            </div>
++            {/* Mobile View */}
++            <div className="block md:hidden">
++              <AlternativeHoldingsListMobile
++                holdings={assetsHoldings}
++                isLoading={isDataLoading}
++                onRowClick={handleRowClick}
++              />
++            </div>
++          </>
++        )
+       )}
+     </>
+   );
+@@ -638,6 +661,7 @@ export const HoldingsPage = () => {
+   // Liabilities content
+   const liabilitiesContent = (
+     <>
++      {accountError && <p role="alert">{t("dashboard:error_loading_accounts")}</p>}
+       {hasNoLiabilities ? (
+         <div className="flex items-center justify-center py-16">
+           <Empty>
+@@ -659,6 +683,9 @@ export const HoldingsPage = () => {
+       ) : (
+         <LiabilityOverview
+           holdings={liabilitiesHoldings}
++          accounts={debts}
++          activeAccounts={activeAccounts}
++          accountError={accountError}
+           isLoading={isDataLoading}
+           onEdit={handleEditAsset}
+           onViewHistory={handleViewHistory}
