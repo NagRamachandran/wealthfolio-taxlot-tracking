@@ -1,4 +1,4 @@
-# wealthfoli-taxlot-tracking
+# wealthfolio-taxlot-tracking
 
 Public patch set and GitHub Actions workflow to build patched **Wealthfolio** Docker images for native **ARM64** (`ubuntu-24.04-arm`) and **AMD64** (`ubuntu-latest`) and publish them to GHCR.
 
