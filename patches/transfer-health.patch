@@ -1,0 +1,166 @@
+--- a/crates/core/src/health/service.rs
++++ b/crates/core/src/health/service.rs
+@@ -1108,4 +1108,108 @@
+ }
+
++// Read-only Health evidence. Never pass review decisions into transfer resolution,
++// lot accounting, cash flows, or performance. Each group expires as a unit.
++#[derive(serde::Deserialize)]
++#[serde(deny_unknown_fields)]
++struct TransferReview {
++    version: u8,
++    groups: Vec<ReviewedEvent>,
++}
++
++#[derive(serde::Deserialize)]
++#[serde(deny_unknown_fields)]
++struct ReviewedEvent {
++    reason: String,
++    records: Vec<Activity>,
++}
++
++impl ReviewedEvent {
++    fn valid_shape(&self) -> bool {
++        let incoming = |r: &Activity| r.effective_type() == "TRANSFER_IN";
++        let outgoing = |r: &Activity| r.effective_type() == "TRANSFER_OUT";
++        let security = |r: &Activity| r.asset_id.is_some() && r.quantity > Some(Decimal::ZERO);
++        match self.records.as_slice() {
++            [r] => match self.reason.as_str() {
++                "opening" | "sweep" => {
++                    incoming(r) && r.asset_id.is_none() && r.amount > Some(Decimal::ZERO)
++                }
++                "inherit" | "spinoff" => incoming(r) && security(r),
++                "retire" | "exercise" | "abandonment" | "worthless" => outgoing(r) && security(r),
++                "conversion" => (incoming(r) || outgoing(r)) && security(r),
++                _ => false,
++            },
++            [a, b] => {
++                let (from, to) = if outgoing(a) { (a, b) } else { (b, a) };
++                if !outgoing(from)
++                    || from.activity_date.date_naive() != to.activity_date.date_naive()
++                {
++                    return false;
++                }
++                let same = from.account_id == to.account_id;
++                let cash = from.asset_id.is_none()
++                    && to.asset_id.is_none()
++                    && from.amount > Some(Decimal::ZERO)
++                    && from.amount == to.amount;
++                match self.reason.as_str() {
++                    "migration" => same && cash && incoming(to),
++                    "sep" => !same && cash && to.effective_type() == "DEPOSIT",
++                    "exchange" | "merger" => same && incoming(to) && security(from) && security(to),
++                    _ => false,
++                }
++            }
++            _ => false,
++        }
++    }
++}
++
++fn reviewed_transfers(
++    data: &[u8],
++    by_id: &HashMap<&str, &Activity>,
++    scope: &HashSet<&str>,
++) -> HashSet<String> {
++    let Ok(review) = serde_json::from_slice::<TransferReview>(data) else {
++        warn!("Invalid transfer health review; keeping all transfer issues");
++        return HashSet::new();
++    };
++    let mut result = HashSet::new();
++    let mut seen = HashSet::new();
++    if review.version != 1 {
++        return result;
++    }
++    for event in &review.groups {
++        if event.records.iter().any(|r| !seen.insert(&r.id)) {
++            return HashSet::new();
++        }
++        if event.valid_shape()
++            && event.records.iter().all(|r| {
++                let Some(current) = by_id.get(r.id.as_str()) else {
++                    return false;
++                };
++                scope.contains(r.account_id.as_str())
++                    && r.is_posted()
++                    && r.source_group_id.is_none()
++                    && r.source_system.as_deref() == Some("CSV")
++                    && r.source_record_id.as_ref().is_some_and(|s| !s.is_empty())
++                    && !r.needs_review
++                    && !r.is_user_modified
++                    && r.activity_type_override.is_none()
++                    && r.currency == "USD"
++                    && r.explicit_external_transfer() != Some(true)
++                    && matches!((serde_json::to_value(r), serde_json::to_value(current)),
++                            (Ok(saved), Ok(live)) if saved == live)
++            })
++        {
++            result.extend(
++                event
++                    .records
++                    .iter()
++                    .filter(|r| r.effective_type() != "DEPOSIT")
++                    .map(|r| r.id.clone()),
++            );
++        }
++    }
++    result
++}
++
+ /// Loads all activities and resolves transfer groups, returning the ones that
+ /// don't form a valid pair, plus posted ungrouped transfers that are not
+@@ -1146,6 +1250,12 @@
+         .collect();
+
++    let reviewed = std::env::var_os("WF_TRANSFER_HEALTH_REVIEW")
++        .and_then(|path| std::fs::read(path).ok())
++        .map(|data| reviewed_transfers(&data, &by_id, &eligible_account_ids))
++        .unwrap_or_default();
+     for activity in activities {
+-        if reported(activity, TransferLinkState::NeedsCounterpart) {
++        if reported(activity, TransferLinkState::NeedsCounterpart)
++            && !reviewed.contains(&activity.id)
++        {
+             groups.push(InvalidTransferGroupInfo {
+                 group_id: format!("ungrouped:{}", activity.id),
+@@ -3186,4 +3296,40 @@
+     }
+
++    #[test]
++    fn transfer_review_requires_both_unchanged_scoped_records() {
++        let mut out = transfer_activity(
++            "out",
++            "a",
++            ACTIVITY_TYPE_TRANSFER_OUT,
++            None,
++            false,
++            ActivityStatus::Posted,
++        );
++        out.currency = "USD".into();
++        out.source_record_id = Some("statement-a".into());
++        let mut deposit = out.clone();
++        deposit.activity_type = "DEPOSIT".into();
++        deposit.account_id = "b".into();
++        deposit.id = "credit".into();
++        deposit.source_record_id = Some("statement-b".into());
++        let event = json!({"reason":"sep","records":[out,deposit]});
++        let data = json!({"version":1,"groups":[event]}).to_string();
++        let check = |data: &str, credit: &Activity, scope: HashSet<&str>| {
++            let rows = HashMap::from([("out", &out), ("credit", credit)]);
++            reviewed_transfers(data.as_bytes(), &rows, &scope)
++        };
++        let scope = HashSet::from(["a", "b"]);
++        assert_eq!(
++            check(&data, &deposit, scope.clone()),
++            HashSet::from(["out".to_owned()])
++        );
++        assert!(check(&data, &deposit, HashSet::from(["a"])).is_empty());
++        assert!(check("{}", &deposit, scope.clone()).is_empty());
++        let duplicate = json!({"version":1,"groups":[event,event]}).to_string();
++        assert!(check(&duplicate, &deposit, scope.clone()).is_empty());
++        deposit.amount = Some(dec!(101));
++        assert!(check(&data, &deposit, scope).is_empty());
++    }
++
+     #[test]
+     fn transfer_integrity_ignores_accounts_outside_health_scope() {
